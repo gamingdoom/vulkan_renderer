@@ -2278,7 +2278,7 @@ int render_frame(application_t* app) {
 //! a pure function of the frame index.
 typedef struct scripted_run_s {
 	int active;
-	uint32_t frame, max_frames;
+	uint32_t frame, max_frames, seed;
 	char path_name[32];
 	char dump_dir[1024];
 	first_person_camera_t base;
@@ -2347,6 +2347,8 @@ int main(int argc, char** argv) {
 		snprintf(run.path_name, sizeof(run.path_name), "%s", cp ? cp : "mixed");
 		const char* dd = getenv("DUMP_FRAMES_DIR");
 		snprintf(run.dump_dir, sizeof(run.dump_dir), "%s", dd ? dd : "");
+		const char* ns = getenv("NOISE_SEED");
+		run.seed = ns ? (uint32_t) atoi(ns) : 0;
 		run.base = app.scene_specification.camera;
 		run.base.rotate_camera = 0;
 	}
@@ -2359,6 +2361,8 @@ int main(int argc, char** argv) {
 			if (run.active) {
 				if (run.frame >= run.max_frames) break;
 				scripted_camera(&app.scene_specification.camera, &run, run.frame);
+				// Fixed noise seed: noise is a pure function of NOISE_SEED and the frame index, identical across methods
+				app.noise_table.random_seed = run.seed + run.frame;
 				if (run.dump_dir[0]) {
 					char png_path[1100];
 					snprintf(png_path, sizeof(png_path), "%s/frame_%05u.png", run.dump_dir, run.frame);
