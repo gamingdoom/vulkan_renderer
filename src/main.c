@@ -232,7 +232,7 @@ void destroy_scene_specification(scene_specification_t* scene) {
 void specify_default_render_settings(render_settings_t* settings) {
 	settings->exposure_factor = 8.0f;
 	settings->roughness_factor = 1.0f;
-	settings->sample_count = 1;
+	settings->sample_count = 64;
 	settings->sampling_strategies = sampling_strategies_diffuse_specular_mis;
 	settings->mis_heuristic = mis_heuristic_optimal_clamped;
 	settings->mis_visibility_estimate = 0.5f;
@@ -243,7 +243,7 @@ void specify_default_render_settings(render_settings_t* settings) {
 	settings->trace_shadow_rays = VK_TRUE;
 	settings->show_polygonal_lights = VK_TRUE;
 	settings->noise_type = noise_type_ahmed;
-	settings->animate_noise = VK_TRUE;
+	settings->animate_noise = VK_FALSE;
 	settings->v_sync = VK_TRUE;
 	settings->show_gui = VK_TRUE;
 }

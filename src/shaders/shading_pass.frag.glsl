@@ -44,6 +44,7 @@
 #define RAY_TRACING_FOR_LOOP(INDEX, COUNT, CLAMPED_COUNT, CODE) for (uint INDEX = 0; INDEX != COUNT; ++INDEX) {CODE}
 #endif
 
+layout(early_fragment_tests) in;
 
 //! Bindings for mesh geometry (see mesh_t in the C code)
 layout (binding = 1) uniform utextureBuffer g_quantized_vertex_positions;
