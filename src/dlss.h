@@ -45,7 +45,7 @@ int dlss_get_required_extensions(uint32_t* instance_count, const char*** instanc
 //! Initializes NGX. feature_lib_dir is searched for libnvidia-ngx-dlss.so.
 int dlss_init(VkInstance instance, VkPhysicalDevice physical_device, VkDevice device, const char* feature_lib_dir);
 //! Creates the DLSS feature (once) for the given resolutions. Records into cmd.
-int dlss_ensure_feature(VkCommandBuffer cmd, uint32_t render_width, uint32_t render_height, uint32_t output_width, uint32_t output_height);
+int dlss_ensure_feature(VkCommandBuffer cmd, uint32_t render_width, uint32_t render_height, uint32_t output_width, uint32_t output_height, float scale);
 //! Records the DLSS upscaling pass into cmd.
 int dlss_evaluate(VkCommandBuffer cmd, const dlss_eval_t* eval);
 void dlss_shutdown(VkDevice device);

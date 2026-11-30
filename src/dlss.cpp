@@ -45,14 +45,21 @@ extern "C" int dlss_init(VkInstance instance, VkPhysicalDevice physical_device, 
 	return 0;
 }
 
-extern "C" int dlss_ensure_feature(VkCommandBuffer cmd, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh) {
+extern "C" int dlss_ensure_feature(VkCommandBuffer cmd, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, float scale) {
 	if (g_feature) return 0;
 	NVSDK_NGX_DLSS_Create_Params create = {};
 	create.Feature.InWidth = rw;
 	create.Feature.InHeight = rh;
 	create.Feature.InTargetWidth = ow;
 	create.Feature.InTargetHeight = oh;
-	create.Feature.InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_MaxPerf;
+	// Pick the DLSS mode whose nominal per-axis scale is closest to the requested one
+	NVSDK_NGX_PerfQuality_Value mode = NVSDK_NGX_PerfQuality_Value_MaxPerf;       // 0.50
+	if (scale > 0.54f) mode = NVSDK_NGX_PerfQuality_Value_Balanced;               // 0.58
+	if (scale > 0.625f) mode = NVSDK_NGX_PerfQuality_Value_MaxQuality;            // 0.667
+	// UltraQuality is not supported; anything between Quality (0.667) and native uses Quality with the
+	// requested (larger) input resolution, and only a 1:1 resolution uses DLAA.
+	if (scale > 0.99f) mode = NVSDK_NGX_PerfQuality_Value_DLAA;                   // 1.0
+	create.Feature.InPerfQualityValue = mode;
 	create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_None;
 	NVSDK_NGX_Parameter* params = nullptr;
 	if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_AllocateParameters(&params))) return 1;

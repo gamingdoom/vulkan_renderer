@@ -51,6 +51,7 @@ const char* const g_scene_paths[][4] = {
 //! at half resolution with jitter and motion vectors and upscaled with NGX.
 static VkBool32 g_dlss = VK_FALSE;
 static VkExtent2D g_render_extent = {0, 0};
+static float g_render_scale = 0.5f;
 static float g_previous_unjittered_world_to_projection[4][4];
 static VkBool32 g_have_previous_matrix = VK_FALSE;
 static uint32_t g_dlss_frame = 0;
@@ -294,8 +295,10 @@ int create_render_targets(render_targets_t* targets, const device_t* device, con
 	// Render resolution: half the output resolution (rounded up) with DLSS
 	g_render_extent = swapchain->extent;
 	if (g_dlss) {
-		g_render_extent.width = (swapchain->extent.width + 1) / 2;
-		g_render_extent.height = (swapchain->extent.height + 1) / 2;
+		g_render_extent.width = (uint32_t) ceilf(swapchain->extent.width * g_render_scale);
+		g_render_extent.height = (uint32_t) ceilf(swapchain->extent.height * g_render_scale);
+		if (g_render_extent.width > swapchain->extent.width) g_render_extent.width = swapchain->extent.width;
+		if (g_render_extent.height > swapchain->extent.height) g_render_extent.height = swapchain->extent.height;
 	}
 	VkExtent3D render_extent_3d = {g_render_extent.width, g_render_extent.height, 1};
 	VkExtent3D upscaled_extent_3d = g_dlss ? (VkExtent3D){swapchain->extent.width, swapchain->extent.height, 1} : (VkExtent3D){1, 1, 1};
@@ -1632,7 +1635,7 @@ int record_dlss_commands(VkCommandBuffer cmd, application_t* app, uint32_t swapc
 		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &present);
 		return 0;
 	}
-	if (dlss_ensure_feature(cmd, g_render_extent.width, g_render_extent.height, app->swapchain.extent.width, app->swapchain.extent.height))
+	if (dlss_ensure_feature(cmd, g_render_extent.width, g_render_extent.height, app->swapchain.extent.width, app->swapchain.extent.height, g_render_scale))
 		return 1;
 	dlss_eval_t eval = {
 		.color = {color->image, color->view, color->image_info.format, VK_IMAGE_ASPECT_COLOR_BIT, g_render_extent.width, g_render_extent.height},
@@ -2216,6 +2219,9 @@ int startup_application(application_t* app, int experiment_index, bool_override_
 	g_dlss = upscaler_requested() ? VK_TRUE : VK_FALSE;
 	if (g_dlss) {
 		const char* e;
+		if ((e = getenv("DLSS_SCALE"))) g_render_scale = (float) atof(e);
+		if (g_render_scale < 0.3f) g_render_scale = 0.3f;
+		if (g_render_scale > 1.0f) g_render_scale = 1.0f;
 		if ((e = getenv("DLSS_MV_SIGN"))) g_dlss_mv_sign = atoi(e);
 		if ((e = getenv("DLSS_JITTER_SIGN_X"))) g_dlss_jitter_sign_x = atoi(e);
 		if ((e = getenv("DLSS_JITTER_SIGN_Y"))) g_dlss_jitter_sign_y = atoi(e);
@@ -2467,8 +2473,9 @@ void write_constants(void* data, application_t* app) {
 	g_have_previous_matrix = VK_TRUE;
 	float jitter_ndc[2] = {0.0f, 0.0f};
 	if (g_dlss && dlss_requested()) {
-		// 32 phases (8 * (2x upscale)^2), centered on the pixel
-		uint32_t phase = (g_dlss_frame % 32) + 1;
+		// 8 * (upscale factor)^2 phases, centered on the pixel
+		uint32_t phases = (uint32_t) ceilf(8.0f / (g_render_scale * g_render_scale));
+		uint32_t phase = (g_dlss_frame % phases) + 1;
 		g_dlss_jitter[0] = (halton(phase, 2) - 0.5f) * (float) g_dlss_jitter_sign_x;
 		g_dlss_jitter[1] = (halton(phase, 3) - 0.5f) * (float) g_dlss_jitter_sign_y;
 		jitter_ndc[0] = 2.0f * g_dlss_jitter[0] / (float) g_render_extent.width;
@@ -2698,6 +2705,11 @@ int main(int argc, char** argv) {
 		snprintf(run.dump_dir, sizeof(run.dump_dir), "%s", dd ? dd : "");
 		const char* ns = getenv("NOISE_SEED");
 		run.seed = ns ? (uint32_t) atoi(ns) : 0;
+		// Animate the noise so that it is a deterministic function of NOISE_SEED and the frame index (as in
+		// real-time applications). With static noise, all methods would share one fixed screen-space pattern, which
+		// favors methods that render on the same pixel grid as the reference. NOISE_ANIMATE=0 restores static noise.
+		const char* na = getenv("NOISE_ANIMATE");
+		app.render_settings.animate_noise = (na && atoi(na) == 0) ? VK_FALSE : VK_TRUE;
 		run.base = app.scene_specification.camera;
 		run.base.rotate_camera = 0;
 	}
