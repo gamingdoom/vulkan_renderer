@@ -4,3 +4,6 @@
 [submodule "ext/imgui"]
 	path = ext/imgui
 	url = https://github.com/ocornut/imgui.git
+[submodule "ext/dlss"]
+	path = ext/dlss
+	url = https://github.com/NVIDIA/DLSS

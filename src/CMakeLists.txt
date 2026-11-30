@@ -1,6 +1,8 @@
 ﻿cmake_policy(SET CMP0076 NEW)
 target_sources(vulkan_renderer PRIVATE
 	camera.c
+	dlss.cpp
+	dlss.h
 	camera.h
 	experiment_list.c
 	frame_timer.c

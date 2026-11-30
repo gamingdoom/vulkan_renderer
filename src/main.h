@@ -259,9 +259,15 @@ typedef struct render_targets_s {
 			image_t depth_buffer;
 			//! The visibility buffer, which stores a primitive index per pixel
 			image_t visibility_buffer;
+			//! Per-pixel motion vectors in pixels (DLSS only)
+			image_t motion_vectors;
+			//! The scene rendered at low resolution (DLSS only)
+			image_t low_res_color;
+			//! The output of DLSS at full resolution (DLSS only)
+			image_t upscaled_color;
 		};
 		//! Array of all render targets available from this object
-		image_t targets[2];
+		image_t targets[5];
 	}* targets;
 } render_targets_t;
 
@@ -489,6 +495,8 @@ typedef struct per_frame_constants_s {
 	float mesh_dequantization_factor[3], padding_0, mesh_dequantization_summand[3];
 	float error_factor;
 	float world_to_projection_space[4][4];
+	float unjittered_world_to_projection_space[4][4];
+	float previous_world_to_projection_space[4][4];
 	float pixel_to_ray_direction_world_space[3][4];
 	float camera_position_world_space[3];
 	float mis_visibility_estimate;

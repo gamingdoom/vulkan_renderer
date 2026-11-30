@@ -23,6 +23,10 @@
 layout (location = 0) in uvec2 g_quantized_vertex_position;
 
 layout (location = 0) flat out uint g_out_primitive_index;
+#ifdef WRITE_MOTION_VECTORS
+layout (location = 1) out vec4 g_out_current_clip;
+layout (location = 2) out vec4 g_out_previous_clip;
+#endif
 
 void main() {
 	vec3 vertex_position_world_space = decode_position_64_bit(g_quantized_vertex_position, g_mesh_dequantization_factor, g_mesh_dequantization_summand);
@@ -30,4 +34,8 @@ void main() {
 	// Without index buffer, the primitive index is the vertex index divided by
 	// three
 	g_out_primitive_index = gl_VertexIndex / 3;
+#ifdef WRITE_MOTION_VECTORS
+	g_out_current_clip = g_unjittered_world_to_projection_space * vec4(vertex_position_world_space, 1.0f);
+	g_out_previous_clip = g_previous_world_to_projection_space * vec4(vertex_position_world_space, 1.0f);
+#endif
 }

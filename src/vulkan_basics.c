@@ -17,6 +17,7 @@
 #include "vulkan_basics.h"
 #include "string_utilities.h"
 #include "math_utilities.h"
+#include "dlss.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,10 +41,28 @@ int create_vulkan_device(device_t* device, const char* application_internal_name
 	};
 	uint32_t surface_extension_count;
 	const char** surface_extension_names = glfwGetRequiredInstanceExtensions(&surface_extension_count);
-	device->instance_extension_count = surface_extension_count;
+	uint32_t ngx_instance_count = 0, ngx_device_count = 0;
+	const char** ngx_instance_names = NULL;
+	const char** ngx_device_names = NULL;
+	if (dlss_requested() && dlss_get_required_extensions(&ngx_instance_count, &ngx_instance_names, &ngx_device_count, &ngx_device_names)) {
+		ngx_instance_count = 0;
+		ngx_device_count = 0;
+	}
+	device->instance_extension_count = surface_extension_count + ngx_instance_count;
 	device->instance_extension_names = malloc(sizeof(char*) * device->instance_extension_count);
 	for (uint32_t i = 0; i != surface_extension_count; ++i)
 		device->instance_extension_names[i] = surface_extension_names[i];
+	for (uint32_t i = 0; i != ngx_instance_count; ++i) {
+		device->instance_extension_names[surface_extension_count + i] = ngx_instance_names[i];
+	}
+	// Drop duplicates
+	for (uint32_t i = 0; i < device->instance_extension_count; ++i)
+		for (uint32_t j = i + 1; j < device->instance_extension_count; ) {
+			if (strcmp(device->instance_extension_names[i], device->instance_extension_names[j]) == 0)
+				device->instance_extension_names[j] = device->instance_extension_names[--device->instance_extension_count];
+			else
+				++j;
+		}
 	const char* layer_names[] = { "VK_LAYER_KHRONOS_validation" };
 	VkInstanceCreateInfo instance_create_info = {
 		.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -146,12 +165,20 @@ int create_vulkan_device(device_t* device, const char* application_internal_name
 	device->device_extension_count = COUNT_OF(base_device_extension_names);
 	if (device->ray_tracing_supported)
 		device->device_extension_count += COUNT_OF(ray_tracing_device_extension_names);
-	device->device_extension_names = malloc(sizeof(char*) * device->device_extension_count);
+	uint32_t device_extension_capacity = device->device_extension_count + ngx_device_count;
+	device->device_extension_names = malloc(sizeof(char*) * device_extension_capacity);
 	for (uint32_t i = 0; i != COUNT_OF(base_device_extension_names); ++i)
 		device->device_extension_names[i] = base_device_extension_names[i];
 	if (device->ray_tracing_supported)
 		for (uint32_t i = 0; i != COUNT_OF(ray_tracing_device_extension_names); ++i)
 			device->device_extension_names[COUNT_OF(base_device_extension_names) + i] = ray_tracing_device_extension_names[i];
+	// Extensions required by NGX (DLSS), without duplicates
+	for (uint32_t i = 0; i != ngx_device_count; ++i) {
+		VkBool32 present = VK_FALSE;
+		for (uint32_t j = 0; j != device->device_extension_count; ++j)
+			if (strcmp(device->device_extension_names[j], ngx_device_names[i]) == 0) present = VK_TRUE;
+		if (!present) device->device_extension_names[device->device_extension_count++] = ngx_device_names[i];
+	}
 	// Create a device
 	float queue_priorities[1] = { 0.0f };
 	VkDeviceQueueCreateInfo queue_info = {
@@ -419,7 +446,7 @@ int create_or_resize_swapchain(swapchain_t* swapchain, const device_t* device, V
 		.presentMode = use_vsync ? VK_PRESENT_MODE_FIFO_KHR : no_vsync_present_mode,
 		.clipped = VK_FALSE,
 		.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
-		.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+		.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
 	};
 	if (resize)
 		swapchain_info.oldSwapchain = old_swapchain.swapchain;

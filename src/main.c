@@ -20,6 +20,7 @@
 #include "frame_timer.h"
 #include "user_interface.h"
 #include "textures.h"
+#include "dlss.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 #include <stdlib.h>
@@ -45,6 +46,27 @@ const char* const g_scene_paths[][4] = {
 	{"Bistro outside", "data/Bistro_outside.vks", "data/Bistro_textures", "data/quicksaves/Bistro_outside.save"},
 };
 
+
+//! DLSS baseline state. Enabled by UPSCALER=dlss; the scene is then rendered
+//! at half resolution with jitter and motion vectors and upscaled with NGX.
+static VkBool32 g_dlss = VK_FALSE;
+static VkExtent2D g_render_extent = {0, 0};
+static float g_previous_unjittered_world_to_projection[4][4];
+static VkBool32 g_have_previous_matrix = VK_FALSE;
+static uint32_t g_dlss_frame = 0;
+static float g_dlss_jitter[2] = {0.0f, 0.0f};
+static int g_dlss_mv_sign = 1, g_dlss_jitter_sign_x = -1, g_dlss_jitter_sign_y = 1, g_dlss_depth_inverted = 0;
+
+//! Halton low-discrepancy sequence
+static float halton(uint32_t index, uint32_t base) {
+	float f = 1.0f, r = 0.0f;
+	while (index > 0) {
+		f /= (float) base;
+		r += f * (float) (index % base);
+		index /= base;
+	}
+	return r;
+}
 
 /*! Writes the camera and lights of the given scene into its associated
 	quicksave file.*/
@@ -257,9 +279,27 @@ void destroy_render_targets(render_targets_t* render_targets, const device_t* de
 	memset(render_targets, 0, sizeof(*render_targets));
 }
 
+//! The UNORM counterpart of an sRGB format. DLSS works on the encoded (display
+//! referred) values, so its inputs and outputs are UNORM and raw copied into
+//! the (possibly sRGB) swapchain image.
+static VkFormat unorm_counterpart(VkFormat format) {
+	if (format == VK_FORMAT_R8G8B8A8_SRGB) return VK_FORMAT_R8G8B8A8_UNORM;
+	if (format == VK_FORMAT_B8G8R8A8_SRGB) return VK_FORMAT_B8G8R8A8_UNORM;
+	return format;
+}
+
 //! Creates render targets and associated objects
 int create_render_targets(render_targets_t* targets, const device_t* device, const swapchain_t* swapchain) {
 	memset(targets, 0, sizeof(*targets));
+	// Render resolution: half the output resolution (rounded up) with DLSS
+	g_render_extent = swapchain->extent;
+	if (g_dlss) {
+		g_render_extent.width = (swapchain->extent.width + 1) / 2;
+		g_render_extent.height = (swapchain->extent.height + 1) / 2;
+	}
+	VkExtent3D render_extent_3d = {g_render_extent.width, g_render_extent.height, 1};
+	VkExtent3D upscaled_extent_3d = g_dlss ? (VkExtent3D){swapchain->extent.width, swapchain->extent.height, 1} : (VkExtent3D){1, 1, 1};
+	VkExtent3D dlss_render_extent_3d = g_dlss ? render_extent_3d : (VkExtent3D){1, 1, 1};
 	VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
 	if (swapchain->format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 || swapchain->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
 		color_format = VK_FORMAT_A2R10G10B10_UNORM_PACK32;
@@ -269,9 +309,9 @@ int create_render_targets(render_targets_t* targets, const device_t* device, con
 				.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
 				.imageType = VK_IMAGE_TYPE_2D,
 				.format = VK_FORMAT_D32_SFLOAT,
-				.extent = {swapchain->extent.width, swapchain->extent.height, 1},
+				.extent = render_extent_3d,
 				.mipLevels = 1, .arrayLayers = 1, .samples = 1,
-				.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+				.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
 			},
 			.view_info = {
 				.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -286,7 +326,7 @@ int create_render_targets(render_targets_t* targets, const device_t* device, con
 				.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
 				.imageType = VK_IMAGE_TYPE_2D,
 				.format = VK_FORMAT_R32_UINT,
-				.extent = {swapchain->extent.width, swapchain->extent.height, 1},
+				.extent = render_extent_3d,
 				.mipLevels = 1, .arrayLayers = 1, .samples = 1,
 				.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
 			},
@@ -296,6 +336,51 @@ int create_render_targets(render_targets_t* targets, const device_t* device, con
 				.subresourceRange = {
 					.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT
 				}
+			}
+		},
+		{// motion vectors (DLSS only; 1x1 otherwise)
+			.image_info = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+				.imageType = VK_IMAGE_TYPE_2D,
+				.format = VK_FORMAT_R16G16_SFLOAT,
+				.extent = dlss_render_extent_3d,
+				.mipLevels = 1, .arrayLayers = 1, .samples = 1,
+				.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+			},
+			.view_info = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+				.viewType = VK_IMAGE_VIEW_TYPE_2D,
+				.subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT}
+			}
+		},
+		{// low resolution color (DLSS only; 1x1 otherwise)
+			.image_info = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+				.imageType = VK_IMAGE_TYPE_2D,
+				.format = unorm_counterpart(swapchain->format),
+				.extent = dlss_render_extent_3d,
+				.mipLevels = 1, .arrayLayers = 1, .samples = 1,
+				.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+			},
+			.view_info = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+				.viewType = VK_IMAGE_VIEW_TYPE_2D,
+				.subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT}
+			}
+		},
+		{// upscaled output (DLSS only; 1x1 otherwise)
+			.image_info = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+				.imageType = VK_IMAGE_TYPE_2D,
+				.format = unorm_counterpart(swapchain->format),
+				.extent = upscaled_extent_3d,
+				.mipLevels = 1, .arrayLayers = 1, .samples = 1,
+				.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+			},
+			.view_info = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+				.viewType = VK_IMAGE_VIEW_TYPE_2D,
+				.subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT}
 			}
 		},
 	};
@@ -462,17 +547,26 @@ int create_geometry_pass(geometry_pass_t* pass, const device_t* device, const sw
 	}
 
 	// Compile a vertex and fragment shader
+	char* geometry_defines[3] = {NULL, NULL, NULL};
+	uint32_t geometry_define_count = 0;
+	if (g_dlss) {
+		geometry_defines[geometry_define_count++] = copy_string("WRITE_MOTION_VECTORS");
+		geometry_defines[geometry_define_count++] = format_uint("VIEWPORT_WIDTH=%u", g_render_extent.width);
+		geometry_defines[geometry_define_count++] = format_uint("VIEWPORT_HEIGHT=%u", g_render_extent.height);
+	}
 	shader_request_t vertex_shader_request = {
 		.shader_file_path = "src/shaders/visibility_pass.vert.glsl",
 		.include_path = "src/shaders",
 		.entry_point = "main",
-		.stage = VK_SHADER_STAGE_VERTEX_BIT
+		.stage = VK_SHADER_STAGE_VERTEX_BIT,
+		.define_count = geometry_define_count, .defines = geometry_defines
 	};
 	shader_request_t fragment_shader_request = {
 		.shader_file_path = "src/shaders/visibility_pass.frag.glsl",
 		.include_path = "src/shaders",
 		.entry_point = "main",
-		.stage = VK_SHADER_STAGE_FRAGMENT_BIT
+		.stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+		.define_count = geometry_define_count, .defines = geometry_defines
 	};
 	if (compile_glsl_shader_with_second_chance(&pass->vertex_shader, device, &vertex_shader_request)) {
 		printf("Failed to compile the vertex shader for the geometry pass.\n");
@@ -516,19 +610,20 @@ int create_geometry_pass(geometry_pass_t* pass, const device_t* device, const sw
 		.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
 		.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT
 	};
+	VkPipelineColorBlendAttachmentState blend_attachment_states[2] = {blend_attachment_state, blend_attachment_state};
 	VkPipelineColorBlendStateCreateInfo blend_info = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-		.attachmentCount = 1,
-		.pAttachments = &blend_attachment_state,
+		.attachmentCount = g_dlss ? 2 : 1,
+		.pAttachments = blend_attachment_states,
 		.logicOp = VK_LOGIC_OP_NO_OP,
 		.blendConstants = {1.0f, 1.0f, 1.0f, 1.0f}
 	};
 	VkViewport viewport = {
 		.x = 0.0f, .y = 0.0f,
-		.width = (float)swapchain->extent.width, .height = (float)swapchain->extent.height,
+		.width = (float)g_render_extent.width, .height = (float)g_render_extent.height,
 		.minDepth = 0.0f, .maxDepth = 1.0f
 	};
-	VkRect2D scissor = {.extent = swapchain->extent};
+	VkRect2D scissor = {.extent = g_render_extent};
 	VkPipelineViewportStateCreateInfo viewport_info = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
 		.viewportCount = 1,
@@ -728,7 +823,7 @@ int create_shading_pass(shading_pass_t* pass, application_t* app)
 	mis_heuristic_t mis_heuristic = app->render_settings.mis_heuristic;
 	sample_polygon_technique_t polygon_technique = app->render_settings.polygon_sampling_technique;
 	error_display_t error_display = app->render_settings.error_display;
-	VkBool32 output_linear_rgb = swapchain->format == VK_FORMAT_R8G8B8A8_SRGB || swapchain->format == VK_FORMAT_B8G8R8A8_SRGB;
+	VkBool32 output_linear_rgb = (swapchain->format == VK_FORMAT_R8G8B8A8_SRGB || swapchain->format == VK_FORMAT_B8G8R8A8_SRGB) && !g_dlss;
 	uint32_t min_polygonal_light_vertex_count = get_min_polygonal_light_vertex_count(&app->scene_specification);
 	uint32_t max_polygonal_light_vertex_count = get_max_polygonal_light_vertex_count(&app->scene_specification);
 	uint32_t max_polygon_vertex_count = get_max_polygon_vertex_count(&app->scene_specification, &app->render_settings);
@@ -859,10 +954,10 @@ int create_shading_pass(shading_pass_t* pass, application_t* app)
 	};
 	VkViewport viewport = {
 		.x = 0.0f, .y = 0.0f,
-		.width = (float) swapchain->extent.width, .height = (float) swapchain->extent.height,
+		.width = (float) g_render_extent.width, .height = (float) g_render_extent.height,
 		.minDepth = 0.0f, .maxDepth = 1.0f
 	};
-	VkRect2D scissor = {.extent = swapchain->extent};
+	VkRect2D scissor = {.extent = g_render_extent};
 	VkPipelineViewportStateCreateInfo viewport_info = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
 		.viewportCount = 1, .pViewports = &viewport,
@@ -1251,26 +1346,37 @@ int create_render_pass(render_pass_t* pass, const device_t* device, const swapch
 			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 			.finalLayout = VK_IMAGE_LAYOUT_GENERAL
 		},
-		{ // 2 - Swapchain image
-			.format = swapchain->format,
+		{ // 2 - Swapchain image (or low resolution color for DLSS)
+			.format = g_dlss ? unorm_counterpart(swapchain->format) : swapchain->format,
 			.samples = VK_SAMPLE_COUNT_1_BIT,
 			.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 			.storeOp = VK_ATTACHMENT_STORE_OP_STORE,
 			.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 			.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
 			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-			.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+			.finalLayout = g_dlss ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+		},
+		{ // 3 - Motion vectors (DLSS only)
+			.format = VK_FORMAT_R16G16_SFLOAT,
+			.samples = VK_SAMPLE_COUNT_1_BIT,
+			.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+			.storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+			.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+			.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+			.finalLayout = VK_IMAGE_LAYOUT_GENERAL
 		},
 	};
 	VkAttachmentReference depth_reference = {.attachment = 0, .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
 	VkAttachmentReference visibility_output_reference = {.attachment = 1, .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
 	VkAttachmentReference visibility_input_reference = {.attachment = 1, .layout = VK_IMAGE_LAYOUT_GENERAL};
 	VkAttachmentReference swapchain_output_reference = {.attachment = 2, .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+	VkAttachmentReference visibility_pass_outputs[2] = {visibility_output_reference, {.attachment = 3, .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
 	VkSubpassDescription subpasses[] = {
 		{ // 0 - visibility pass
 			.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
 			.pDepthStencilAttachment = &depth_reference,
-			.colorAttachmentCount = 1, .pColorAttachments = &visibility_output_reference,
+			.colorAttachmentCount = g_dlss ? 2 : 1, .pColorAttachments = visibility_pass_outputs,
 		},
 		{ // 1 - shading pass
 			.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -1311,7 +1417,7 @@ int create_render_pass(render_pass_t* pass, const device_t* device, const swapch
 	};
 	VkRenderPassCreateInfo renderpass_info = {
 		.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-		.attachmentCount = COUNT_OF(attachments), .pAttachments = attachments,
+		.attachmentCount = g_dlss ? COUNT_OF(attachments) : COUNT_OF(attachments) - 1, .pAttachments = attachments,
 		.subpassCount = COUNT_OF(subpasses), .pSubpasses = subpasses,
 		.dependencyCount = COUNT_OF(dependencies), .pDependencies = dependencies
 	};
@@ -1322,14 +1428,14 @@ int create_render_pass(render_pass_t* pass, const device_t* device, const swapch
 	}
 
 	// Create one framebuffer per swapchain image
-	VkImageView framebuffer_attachments[3];
+	VkImageView framebuffer_attachments[4];
 	VkFramebufferCreateInfo framebuffer_info = {
 		.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
 		.renderPass = pass->render_pass,
-		.attachmentCount = COUNT_OF(framebuffer_attachments),
+		.attachmentCount = g_dlss ? COUNT_OF(framebuffer_attachments) : COUNT_OF(framebuffer_attachments) - 1,
 		.pAttachments = framebuffer_attachments,
-		.width = swapchain->extent.width,
-		.height = swapchain->extent.height,
+		.width = g_render_extent.width,
+		.height = g_render_extent.height,
 		.layers = 1
 	};
 	pass->framebuffer_count = swapchain->image_count;
@@ -1338,7 +1444,8 @@ int create_render_pass(render_pass_t* pass, const device_t* device, const swapch
 	for (uint32_t i = 0; i != pass->framebuffer_count; ++i) {
 		framebuffer_attachments[0] = render_targets->targets[i].depth_buffer.view;
 		framebuffer_attachments[1] = render_targets->targets[i].visibility_buffer.view;
-		framebuffer_attachments[2] = swapchain->image_views[i];
+		framebuffer_attachments[2] = g_dlss ? render_targets->targets[i].low_res_color.view : swapchain->image_views[i];
+		framebuffer_attachments[3] = render_targets->targets[i].motion_vectors.view;
 		if (vkCreateFramebuffer(device->device, &framebuffer_info, NULL, &pass->framebuffers[i])) {
 			printf("Failed to create a framebuffer for the main render pass.\n");
 			destroy_render_pass(pass, device);
@@ -1391,6 +1498,189 @@ int render_gui(VkCommandBuffer cmd, application_t* app, uint32_t swapchain_index
 }
 
 
+
+//! GPU timing (GPU_TIMING=1): timestamps at the start and end of each frame's command buffer
+static VkQueryPool g_timestamp_pool = VK_NULL_HANDLE;
+static uint32_t g_timestamp_pool_size = 0;
+static VkBool32 g_timestamp_valid[16];
+static double g_gpu_ms[65536];
+static uint32_t g_gpu_ms_count = 0;
+static double g_timestamp_period_ns = 1.0;
+
+static VkBool32 gpu_timing_enabled(void) {
+	static int enabled = -1;
+	if (enabled < 0) { const char* e = getenv("GPU_TIMING"); enabled = e && atoi(e) != 0; }
+	return enabled ? VK_TRUE : VK_FALSE;
+}
+
+//! Reads the timestamps previously written for the given swapchain image
+static void collect_gpu_timing(const device_t* device, uint32_t swapchain_index) {
+	if (!g_timestamp_pool || swapchain_index >= 16 || !g_timestamp_valid[swapchain_index]) return;
+	uint64_t t[2];
+	if (vkGetQueryPoolResults(device->device, g_timestamp_pool, 2 * swapchain_index, 2, sizeof(t), t, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS
+		&& g_gpu_ms_count < COUNT_OF(g_gpu_ms))
+		g_gpu_ms[g_gpu_ms_count++] = (double) (t[1] - t[0]) * g_timestamp_period_ns * 1.0e-6;
+	g_timestamp_valid[swapchain_index] = VK_FALSE;
+}
+
+static int compare_doubles(const void* a, const void* b) {
+	double x = *(const double*) a, y = *(const double*) b;
+	return (x > y) - (x < y);
+}
+
+//! Prints the median GPU frame time over all recorded frames, ignoring the first few
+static void print_gpu_timing(void) {
+	if (!gpu_timing_enabled() || g_gpu_ms_count < 8) return;
+	uint32_t skip = 5;
+	double* first = g_gpu_ms + skip;
+	uint32_t n = g_gpu_ms_count - skip;
+	qsort(first, n, sizeof(double), compare_doubles);
+	printf("GPU_MS %.4f\n", first[n / 2]);
+}
+
+//! Records the DLSS upscaling pass and copies its result to the swapchain image
+int record_dlss_commands(VkCommandBuffer cmd, application_t* app, uint32_t swapchain_index) {
+	const render_targets_t* rt = &app->render_targets;
+	image_t* depth = &rt->targets[swapchain_index].depth_buffer;
+	image_t* mv = &rt->targets[swapchain_index].motion_vectors;
+	image_t* color = &rt->targets[swapchain_index].low_res_color;
+	image_t* output = &rt->targets[swapchain_index].upscaled_color;
+	VkImage swapchain_image = app->swapchain.images[swapchain_index];
+	VkImageSubresourceRange color_range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+	VkImageSubresourceRange depth_range = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+	// Depth to a readable layout, output to general
+	VkImageMemoryBarrier barriers[2] = {
+		{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+			.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = depth->image, .subresourceRange = depth_range
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = 0,
+			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = output->image, .subresourceRange = color_range
+		},
+	};
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, barriers);
+	if (!dlss_requested()) {
+		// Bilinear baseline: blit the low resolution color straight into the swapchain image
+		VkImageMemoryBarrier blit_barriers[3] = {
+			{
+				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+				.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+				.oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.image = color->image, .subresourceRange = color_range
+			},
+			{
+				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+				.srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+				.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.image = swapchain_image, .subresourceRange = color_range
+			},
+			{
+				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+				.srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+				.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.image = output->image, .subresourceRange = color_range
+			},
+		};
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 3, blit_barriers);
+		VkImageBlit bilinear_blit = {
+			.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+			.srcOffsets = {{0, 0, 0}, {(int32_t) g_render_extent.width, (int32_t) g_render_extent.height, 1}},
+			.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+			.dstOffsets = {{0, 0, 0}, {(int32_t) app->swapchain.extent.width, (int32_t) app->swapchain.extent.height, 1}},
+		};
+		// Blit UNORM to UNORM (encoded values stay encoded), then raw copy into the swapchain image
+		vkCmdBlitImage(cmd, color->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bilinear_blit, VK_FILTER_LINEAR);
+		VkImageMemoryBarrier to_copy[2] = {
+			{
+				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+				.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+				.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.image = output->image, .subresourceRange = color_range
+			},
+			blit_barriers[1],
+		};
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, to_copy);
+		VkImageCopy raw_copy = {
+			.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+			.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+			.extent = {app->swapchain.extent.width, app->swapchain.extent.height, 1},
+		};
+		vkCmdCopyImage(cmd, output->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchain_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &raw_copy);
+		VkImageMemoryBarrier present = {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = 0,
+			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = swapchain_image, .subresourceRange = color_range
+		};
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &present);
+		return 0;
+	}
+	if (dlss_ensure_feature(cmd, g_render_extent.width, g_render_extent.height, app->swapchain.extent.width, app->swapchain.extent.height))
+		return 1;
+	dlss_eval_t eval = {
+		.color = {color->image, color->view, color->image_info.format, VK_IMAGE_ASPECT_COLOR_BIT, g_render_extent.width, g_render_extent.height},
+		.depth = {depth->image, depth->view, depth->image_info.format, VK_IMAGE_ASPECT_DEPTH_BIT, g_render_extent.width, g_render_extent.height},
+		.motion_vectors = {mv->image, mv->view, mv->image_info.format, VK_IMAGE_ASPECT_COLOR_BIT, g_render_extent.width, g_render_extent.height},
+		.output = {output->image, output->view, output->image_info.format, VK_IMAGE_ASPECT_COLOR_BIT, app->swapchain.extent.width, app->swapchain.extent.height},
+		.jitter_x = g_dlss_jitter[0], .jitter_y = g_dlss_jitter[1],
+		.mv_scale_x = (float) g_dlss_mv_sign, .mv_scale_y = (float) g_dlss_mv_sign,
+		.reset = g_dlss_frame == 0,
+		.depth_inverted = g_dlss_depth_inverted,
+	};
+	if (dlss_evaluate(cmd, &eval)) return 1;
+	// Copy the upscaled image into the swapchain image
+	VkImageMemoryBarrier copy_barriers[2] = {
+		{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = output->image, .subresourceRange = color_range
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = swapchain_image, .subresourceRange = color_range
+		},
+	};
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, copy_barriers);
+	// Raw copy: UNORM and sRGB variants of a format are copy-compatible
+	VkImageCopy copy_region = {
+		.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+		.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+		.extent = {app->swapchain.extent.width, app->swapchain.extent.height, 1},
+	};
+	vkCmdCopyImage(cmd, output->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchain_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy_region);
+	VkImageMemoryBarrier present_barrier = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = 0,
+		.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.image = swapchain_image, .subresourceRange = color_range
+	};
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &present_barrier);
+	return 0;
+}
+
 /*! This function records commands for rendering a frame to the given swapchain
 	image into the given command buffer
 	\return 0 on success.*/
@@ -1405,19 +1695,32 @@ int record_render_frame_commands(VkCommandBuffer cmd, application_t* app, uint32
 		printf("Failed to begin using a command buffer for rendering the scene.\n");
 		return 1;
 	}
+	if (gpu_timing_enabled() && swapchain_index < 16) {
+		if (!g_timestamp_pool) {
+			VkPhysicalDeviceProperties props;
+			vkGetPhysicalDeviceProperties(device->physical_device, &props);
+			g_timestamp_period_ns = props.limits.timestampPeriod;
+			g_timestamp_pool_size = 2 * 16;
+			VkQueryPoolCreateInfo qp = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = g_timestamp_pool_size};
+			vkCreateQueryPool(device->device, &qp, NULL, &g_timestamp_pool);
+		}
+		vkCmdResetQueryPool(cmd, g_timestamp_pool, 2 * swapchain_index, 2);
+		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_timestamp_pool, 2 * swapchain_index);
+	}
 	// Begin the render pass that renders the whole frame
 	VkClearValue clear_values[] = {
 		{.depthStencil = {.depth = 1.0f}},
 		{.color = {.uint32 = {0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF}}},
 		{.color = {.uint32 = {0, 0, 0, 0}}},
+		{.color = {.float32 = {0, 0, 0, 0}}},
 	};
 	VkRenderPassBeginInfo render_pass_begin = {
 		.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
 		.renderPass = app->render_pass.render_pass,
 		.framebuffer = app->render_pass.framebuffers[swapchain_index],
 		.renderArea.offset = {0, 0},
-		.renderArea.extent = app->swapchain.extent,
-		.clearValueCount = COUNT_OF(clear_values), .pClearValues = clear_values
+		.renderArea.extent = g_render_extent,
+		.clearValueCount = g_dlss ? COUNT_OF(clear_values) : COUNT_OF(clear_values) - 1, .pClearValues = clear_values
 	};
 	vkCmdBeginRenderPass(cmd, &render_pass_begin, VK_SUBPASS_CONTENTS_INLINE);
 	// Render the scene to the visibility buffer
@@ -1444,7 +1747,15 @@ int record_render_frame_commands(VkCommandBuffer cmd, application_t* app, uint32
 	}
 	// The frame is rendered completely
 	vkCmdEndRenderPass(cmd);
+	if (g_dlss && record_dlss_commands(cmd, app, swapchain_index)) {
+		printf("Failed to record DLSS commands.\n");
+		return 1;
+	}
 
+	if (gpu_timing_enabled() && g_timestamp_pool && swapchain_index < 16) {
+		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_timestamp_pool, 2 * swapchain_index + 1);
+		g_timestamp_valid[swapchain_index] = VK_TRUE;
+	}
 	// Finish recording
 	if (vkEndCommandBuffer(cmd)) {
 		printf("Failed to end using a command buffer for rendering the scene.\n");
@@ -1777,6 +2088,7 @@ int implement_screenshot(screenshot_t* screenshot, const swapchain_t* swapchain,
 void destroy_application(application_t* app) {
 	if(app->device.device)
 		vkDeviceWaitIdle(app->device.device);
+	if (dlss_requested() && app->device.device) dlss_shutdown(app->device.device);
 	destroy_frame_queue(&app->frame_queue, &app->device);
 	destroy_interface_pass(&app->interface_pass, &app->device);
 	destroy_shading_pass(&app->shading_pass, &app->device);
@@ -1900,8 +2212,22 @@ int startup_application(application_t* app, int experiment_index, bool_override_
 	g_glfw_application = app;
 	const char application_display_name[] = "Vulkan renderer";
 	const char application_internal_name[] = "vulkan_renderer";
+	// DLSS baseline requested?
+	g_dlss = upscaler_requested() ? VK_TRUE : VK_FALSE;
+	if (g_dlss) {
+		const char* e;
+		if ((e = getenv("DLSS_MV_SIGN"))) g_dlss_mv_sign = atoi(e);
+		if ((e = getenv("DLSS_JITTER_SIGN_X"))) g_dlss_jitter_sign_x = atoi(e);
+		if ((e = getenv("DLSS_JITTER_SIGN_Y"))) g_dlss_jitter_sign_y = atoi(e);
+		if ((e = getenv("DLSS_DEPTH_INVERTED"))) g_dlss_depth_inverted = atoi(e);
+	}
 	// Create the device
 	if (create_vulkan_device(&app->device, application_internal_name, 0, VK_TRUE)) {
+		destroy_application(app);
+		return 1;
+	}
+	if (dlss_requested() && dlss_init(app->device.instance, app->device.physical_device, app->device.device, DLSS_FEATURE_LIB_DIR)) {
+		printf("Failed to initialize DLSS.\n");
 		destroy_application(app);
 		return 1;
 	}
@@ -2123,7 +2449,7 @@ void write_constants(void* data, application_t* app) {
 		.mesh_dequantization_summand = {scene->mesh.dequantization_summand[0], scene->mesh.dequantization_summand[1], scene->mesh.dequantization_summand[2]},
 		.camera_position_world_space = {camera->position_world_space[0], camera->position_world_space[1], camera->position_world_space[2]},
 		.mis_visibility_estimate = app->render_settings.mis_visibility_estimate,
-		.viewport_size = app->swapchain.extent,
+		.viewport_size = g_render_extent,
 		.cursor_position = { (int32_t) cursor_position[0], (int32_t) cursor_position[1] },
 		.ltc_constants = app->ltc_table.constants,
 		.error_factor = powf(10.0f, -app->render_settings.error_min_exponent),
@@ -2133,16 +2459,37 @@ void write_constants(void* data, application_t* app) {
 	};
 	set_noise_constants(constants.noise_resolution_mask, &constants.noise_texture_index_mask, constants.noise_random_numbers, &app->noise_table, app->render_settings.animate_noise && (app->screenshot.frame_bits == 0));
 	get_world_to_projection_space(constants.world_to_projection_space, camera, get_aspect_ratio(&app->swapchain));
+	// Unjittered and previous transforms for motion vectors; jitter for DLSS
+	memcpy(constants.unjittered_world_to_projection_space, constants.world_to_projection_space, sizeof(constants.world_to_projection_space));
+	if (g_have_previous_matrix) memcpy(constants.previous_world_to_projection_space, g_previous_unjittered_world_to_projection, sizeof(constants.world_to_projection_space));
+	else memcpy(constants.previous_world_to_projection_space, constants.world_to_projection_space, sizeof(constants.world_to_projection_space));
+	memcpy(g_previous_unjittered_world_to_projection, constants.world_to_projection_space, sizeof(constants.world_to_projection_space));
+	g_have_previous_matrix = VK_TRUE;
+	float jitter_ndc[2] = {0.0f, 0.0f};
+	if (g_dlss && dlss_requested()) {
+		// 32 phases (8 * (2x upscale)^2), centered on the pixel
+		uint32_t phase = (g_dlss_frame % 32) + 1;
+		g_dlss_jitter[0] = (halton(phase, 2) - 0.5f) * (float) g_dlss_jitter_sign_x;
+		g_dlss_jitter[1] = (halton(phase, 3) - 0.5f) * (float) g_dlss_jitter_sign_y;
+		jitter_ndc[0] = 2.0f * g_dlss_jitter[0] / (float) g_render_extent.width;
+		jitter_ndc[1] = 2.0f * g_dlss_jitter[1] / (float) g_render_extent.height;
+		// Shift the projected position by the jitter: clip.xy += jitter * clip.w
+		for (uint32_t k = 0; k != 4; ++k) {
+			constants.world_to_projection_space[0][k] += jitter_ndc[0] * constants.world_to_projection_space[3][k];
+			constants.world_to_projection_space[1][k] += jitter_ndc[1] * constants.world_to_projection_space[3][k];
+		}
+	}
 	// Construct the transform that produces ray directions from pixel
 	// coordinates
 	float viewport_transform[4];
-	viewport_transform[0] = 2.0f / app->swapchain.extent.width;
-	viewport_transform[1] = 2.0f / app->swapchain.extent.height;
-	viewport_transform[2] = 0.5f * viewport_transform[0] - 1.0f;
-	viewport_transform[3] = 0.5f * viewport_transform[1] - 1.0f;
+	viewport_transform[0] = 2.0f / g_render_extent.width;
+	viewport_transform[1] = 2.0f / g_render_extent.height;
+	// A jittered sample at pixel center p sees what the unjittered camera sees at p - jitter
+	viewport_transform[2] = 0.5f * viewport_transform[0] - 1.0f - jitter_ndc[0];
+	viewport_transform[3] = 0.5f * viewport_transform[1] - 1.0f - jitter_ndc[1];
 	float projection_to_world_space_no_translation[4][4];
 	float world_to_projection_space_no_translation[4][4];
-	memcpy(world_to_projection_space_no_translation, constants.world_to_projection_space, sizeof(world_to_projection_space_no_translation));
+	memcpy(world_to_projection_space_no_translation, constants.unjittered_world_to_projection_space, sizeof(world_to_projection_space_no_translation));
 	world_to_projection_space_no_translation[0][3] = 0.0f;
 	world_to_projection_space_no_translation[1][3] = 0.0f;
 	world_to_projection_space_no_translation[2][3] = 0.0f;
@@ -2224,6 +2571,7 @@ int render_frame(application_t* app) {
 			return 1;
 		}
 	}
+	if (gpu_timing_enabled() && workload->used) collect_gpu_timing(&app->device, swapchain_index);
 	workload->used = VK_TRUE;
 	// Update the constant buffer
 	write_constants((char*) app->constant_buffers.data + app->constant_buffers.buffers.buffers[swapchain_index].offset, app);
@@ -2267,6 +2615,7 @@ int render_frame(application_t* app) {
 		printf("Failed to present the rendered frame to the window. Error code %d. Attempting a swapchain resize.\n", present_result);
 		app->frame_queue.recreate_swapchain = VK_TRUE;
 	}
+	++g_dlss_frame;
 	return 0;
 }
 
@@ -2373,6 +2722,7 @@ int main(int argc, char** argv) {
 			if (run.active) ++run.frame;
 		}
 	}
+	print_gpu_timing();
 	// Clean up
 	destroy_application(&app);
 	return 0;

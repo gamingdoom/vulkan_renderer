@@ -24,6 +24,9 @@ layout (std140, row_major, binding = 0) uniform per_frame_constants {
 	float g_error_factor;
 	//! The transform from world space to projection space
 	mat4 g_world_to_projection_space;
+	//! The same transform without sub-pixel jitter (current and previous
+	//! frame), used to compute motion vectors for temporal upscaling
+	mat4 g_unjittered_world_to_projection_space, g_previous_world_to_projection_space;
 	//! Turns a column vector (pixel.x, pixel.y, 1.0f) with integer screen
 	//! space coordinates into an unnormalized world space ray direction for
 	//! the center of that pixel
