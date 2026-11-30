@@ -23,6 +23,8 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 #include <stdlib.h>
+#include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 
@@ -2269,6 +2271,53 @@ int render_frame(application_t* app) {
 }
 
 
+//! State for deterministic, scripted benchmarking. Controlled by environment
+//! variables RENDER_FRAMES (exit after exactly N frames), CAMERA_PATH
+//! (slow_translate, fast_pan, stop_and_go or mixed) and DUMP_FRAMES_DIR
+//! (write every frame losslessly to frame_%05d.png there). The camera pose is
+//! a pure function of the frame index.
+typedef struct scripted_run_s {
+	int active;
+	uint32_t frame, max_frames;
+	char path_name[32];
+	char dump_dir[1024];
+	first_person_camera_t base;
+} scripted_run_t;
+
+//! Distance in meters moved after the given number of frames of a segment
+static float scripted_distance(const char* name, uint32_t f) {
+	const float slow = 0.01f;
+	if (strcmp(name, "stop_and_go") == 0) return slow * 5.0f * ((f / 60) * 30 + (f % 60 < 30 ? f % 60 : 30));
+	return slow * (float) f;
+}
+
+//! Sets the camera for the given frame index relative to the base pose
+static void scripted_camera(first_person_camera_t* cam, const scripted_run_t* run, uint32_t frame) {
+	*cam = run->base;
+	const char* name = run->path_name;
+	float dist = 0.0f, pan = 0.0f;
+	if (strcmp(name, "slow_translate") == 0 || strcmp(name, "stop_and_go") == 0) dist = scripted_distance(name, frame);
+	else if (strcmp(name, "fast_pan") == 0) pan = 0.03f * (float) frame;
+	else if (strcmp(name, "mixed") == 0) {
+		// 200-frame segments: slow translate, fast pan, stop-and-go, repeating
+		uint32_t seg = frame / 200, f = frame % 200;
+		for (uint32_t i = 0; i < seg; ++i) {
+			if (i % 3 == 0) dist += scripted_distance("slow_translate", 200);
+			else if (i % 3 == 1) pan += 0.03f * 200.0f;
+			else dist += scripted_distance("stop_and_go", 200);
+		}
+		if (seg % 3 == 0) dist += scripted_distance("slow_translate", f);
+		else if (seg % 3 == 1) pan += 0.03f * (float) f;
+		else dist += scripted_distance("stop_and_go", f);
+	}
+	// Translate along the camera's horizontal forward direction at frame 0
+	float rz = run->base.rotation_z;
+	cam->position_world_space[0] += dist * -sinf(rz);
+	cam->position_world_space[1] += dist * cosf(rz);
+	cam->rotation_z += pan;
+}
+
+
 int main(int argc, char** argv) {
 	// Parse settings, e.g. which experiment should be shown
 	int experiment = -1;
@@ -2289,13 +2338,35 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	if (gui_override != bool_override_none) app.render_settings.show_gui = gui_override;
+	scripted_run_t run = {0};
+	const char* env_frames = getenv("RENDER_FRAMES");
+	if (env_frames && atoi(env_frames) > 0) {
+		run.active = 1;
+		run.max_frames = (uint32_t) atoi(env_frames);
+		const char* cp = getenv("CAMERA_PATH");
+		snprintf(run.path_name, sizeof(run.path_name), "%s", cp ? cp : "mixed");
+		const char* dd = getenv("DUMP_FRAMES_DIR");
+		snprintf(run.dump_dir, sizeof(run.dump_dir), "%s", dd ? dd : "");
+		run.base = app.scene_specification.camera;
+		run.base.rotate_camera = 0;
+	}
 	// Main loop
 	while (!glfwWindowShouldClose(app.swapchain.window)) {
 		glfwPollEvents();
 		// Check whether the window is minimized
 		if (app.swapchain.swapchain) {
 			if (handle_frame_input(&app)) break;
+			if (run.active) {
+				if (run.frame >= run.max_frames) break;
+				scripted_camera(&app.scene_specification.camera, &run, run.frame);
+				if (run.dump_dir[0]) {
+					char png_path[1100];
+					snprintf(png_path, sizeof(png_path), "%s/frame_%05u.png", run.dump_dir, run.frame);
+					take_screenshot(&app.screenshot, png_path, NULL, NULL);
+				}
+			}
 			if (render_frame(&app)) break;
+			if (run.active) ++run.frame;
 		}
 	}
 	// Clean up
