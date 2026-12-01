@@ -2022,7 +2022,10 @@ int create_screenshot_staging_buffers(screenshot_t* screenshot, const swapchain_
 			.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
 		}
 	};
-	if (create_images(&screenshot->staging, device, &staging_request, 1, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+	// Reading back through uncached (write-combined) host memory is extremely slow (~15 MB/s measured), so prefer
+	// cached host memory and fall back to the old choice if no such memory type exists for the image
+	if (create_images(&screenshot->staging, device, &staging_request, 1, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+		&& create_images(&screenshot->staging, device, &staging_request, 1, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
 		printf("Failed to create a staging image for taking a screenshot.\n");
 		return 1;
 	}
@@ -2038,6 +2041,100 @@ int create_screenshot_staging_buffers(screenshot_t* screenshot, const swapchain_
 //! Helper for implement_screenshot(). More precisely, it copies contents of
 //! the swapchain image first to the staging image and then to the appropriate
 //! part of the LDR buffer.
+#include <time.h>
+static double g_prof[4] = {0, 0, 0, 0};
+static double prof_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
+
+//! ---- Fast frame dumps for scripted runs ----
+//! PNG encoding is the bottleneck of dumped runs, so scripted runs use a low compression level (still lossless) and
+//! encode on worker threads. ACCUM_SUBFRAMES=N renders N sub-frames (different noise seeds, optionally different jitter
+//! phases) per output frame and writes only their average (computed in linear light), which replaces writing and
+//! averaging N separate runs.
+#include <pthread.h>
+typedef struct png_job_s { char* path; uint8_t* data; int width, height; } png_job_t;
+#define PNG_QUEUE_SIZE 8
+static png_job_t g_png_queue[PNG_QUEUE_SIZE];
+static int g_png_head = 0, g_png_count = 0, g_png_pending = 0, g_png_threads_started = 0;
+static pthread_mutex_t g_png_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_png_not_empty = PTHREAD_COND_INITIALIZER, g_png_not_full = PTHREAD_COND_INITIALIZER, g_png_idle = PTHREAD_COND_INITIALIZER;
+static VkBool32 g_async_png = VK_FALSE;
+
+static void* png_worker(void* unused) {
+	(void) unused;
+	for (;;) {
+		pthread_mutex_lock(&g_png_mutex);
+		while (g_png_count == 0) pthread_cond_wait(&g_png_not_empty, &g_png_mutex);
+		png_job_t job = g_png_queue[g_png_head];
+		g_png_head = (g_png_head + 1) % PNG_QUEUE_SIZE;
+		--g_png_count;
+		pthread_cond_signal(&g_png_not_full);
+		pthread_mutex_unlock(&g_png_mutex);
+		if (!stbi_write_png(job.path, job.width, job.height, 3, job.data, job.width * 3))
+			printf("Failed to store a screenshot to the *.png file at %s.\n", job.path);
+		free(job.path);
+		free(job.data);
+		pthread_mutex_lock(&g_png_mutex);
+		if (--g_png_pending == 0) pthread_cond_broadcast(&g_png_idle);
+		pthread_mutex_unlock(&g_png_mutex);
+	}
+	return NULL;
+}
+
+//! Queues a PNG for encoding on a worker thread; takes a copy of the pixels
+static void write_png_async(const char* path, const uint8_t* rgb, int width, int height) {
+	if (!g_png_threads_started) {
+		for (int i = 0; i != 3; ++i) {
+			pthread_t thread;
+			pthread_create(&thread, NULL, png_worker, NULL);
+			pthread_detach(thread);
+		}
+		g_png_threads_started = 1;
+	}
+	png_job_t job = {copy_string(path), malloc((size_t) width * height * 3), width, height};
+	memcpy(job.data, rgb, (size_t) width * height * 3);
+	pthread_mutex_lock(&g_png_mutex);
+	while (g_png_count == PNG_QUEUE_SIZE) pthread_cond_wait(&g_png_not_full, &g_png_mutex);
+	g_png_queue[(g_png_head + g_png_count) % PNG_QUEUE_SIZE] = job;
+	++g_png_count;
+	++g_png_pending;
+	pthread_cond_signal(&g_png_not_empty);
+	pthread_mutex_unlock(&g_png_mutex);
+}
+
+static void flush_png_writes(void) {
+	pthread_mutex_lock(&g_png_mutex);
+	while (g_png_pending != 0) pthread_cond_wait(&g_png_idle, &g_png_mutex);
+	pthread_mutex_unlock(&g_png_mutex);
+}
+
+static uint32_t g_accum_subframes = 1, g_accum_count = 0;
+static float* g_accum = NULL;
+static float g_srgb_to_linear[256];
+
+static void accumulate_and_maybe_write(const char* path, const uint8_t* rgb, int width, int height) {
+	size_t n = (size_t) width * height * 3;
+	if (!g_accum) {
+		g_accum = calloc(n, sizeof(float));
+		for (int i = 0; i != 256; ++i) {
+			float v = i / 255.0f;
+			g_srgb_to_linear[i] = (v <= 0.04045f) ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
+		}
+	}
+	for (size_t i = 0; i != n; ++i) g_accum[i] += g_srgb_to_linear[rgb[i]];
+	if (++g_accum_count < g_accum_subframes) return;
+	uint8_t* out = malloc(n);
+	float inv = 1.0f / (float) g_accum_subframes;
+	for (size_t i = 0; i != n; ++i) {
+		float v = fminf(fmaxf(g_accum[i] * inv, 0.0f), 1.0f);
+		v = (v <= 0.0031308f) ? 12.92f * v : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f;
+		out[i] = (uint8_t) (v * 255.0f + 0.5f);
+	}
+	memset(g_accum, 0, n * sizeof(float));
+	g_accum_count = 0;
+	write_png_async(path, out, width, height);
+	free(out);
+}
+
 int grab_screenshot_ldr(screenshot_t* screenshot, const swapchain_t* swapchain, const device_t* device, uint32_t swapchain_index) {
 	// Wait for all rendering to finish
 	if (vkDeviceWaitIdle(device->device)) {
@@ -2160,6 +2257,7 @@ int implement_screenshot(screenshot_t* screenshot, const swapchain_t* swapchain,
 	VkBool32 hdr_mode = (screenshot->path_hdr != NULL);
 	if (!screenshot->path_png && !screenshot->path_jpg && !hdr_mode)
 		return 0;
+	double t0 = prof_now();
 	// If we are just getting started, allocate staging memory
 	if (screenshot->frame_bits != frame_bits_hdr_high) {
 		if (create_screenshot_staging_buffers(screenshot, swapchain, device)) {
@@ -2167,13 +2265,22 @@ int implement_screenshot(screenshot_t* screenshot, const swapchain_t* swapchain,
 			return 1;
 		}
 	}
+	double t1 = prof_now();
 	// Grab swapchain contents and convert to LDR
 	if (grab_screenshot_ldr(screenshot, swapchain, device, swapchain_index)) {
 		destroy_screenshot(screenshot, device);
 		return 1;
 	}
+	double t2 = prof_now();
+	g_prof[0] += t1 - t0; g_prof[1] += t2 - t1;
 	// Store the image
-	if (screenshot->path_png) {
+	if (screenshot->path_png && g_accum_subframes > 1) {
+		accumulate_and_maybe_write(screenshot->path_png, screenshot->ldr_copy, (int) swapchain->extent.width, (int) swapchain->extent.height);
+	}
+	else if (screenshot->path_png && g_async_png) {
+		write_png_async(screenshot->path_png, screenshot->ldr_copy, (int) swapchain->extent.width, (int) swapchain->extent.height);
+	}
+	else if (screenshot->path_png) {
 		int stride = swapchain->extent.width * 3 * sizeof(uint8_t);
 		if (!stbi_write_png(screenshot->path_png, (int) swapchain->extent.width, (int) swapchain->extent.height, 3, screenshot->ldr_copy, stride)) {
 			printf("Failed to store a screenshot to the *.png file at %s. Please check path and permissions.\n", screenshot->path_png);
@@ -2201,11 +2308,14 @@ int implement_screenshot(screenshot_t* screenshot, const swapchain_t* swapchain,
 		}
 		printf("Wrote screenshot to %s.\n", screenshot->path_hdr);
 	}
+	g_prof[2] += prof_now() - t2;
+	double t3 = prof_now();
 	if (screenshot->frame_bits == frame_bits_hdr_low)
 		// The screenshot will be completed in the next frame
 		screenshot->frame_bits = frame_bits_hdr_high;
 	else
 		destroy_screenshot(screenshot, device);
+	g_prof[3] += prof_now() - t3;
 	return 0;
 }
 
@@ -2764,6 +2874,8 @@ int render_frame(application_t* app) {
 typedef struct scripted_run_s {
 	int active;
 	uint32_t frame, max_frames, seed;
+	uint32_t sub, subframes;   //!< ACCUM_SUBFRAMES: sub-frames averaged into each output frame
+	int accum_jitter;          //!< ACCUM_JITTER=1: sub-frame s uses Halton phase (frame + 5 (s + 1)) % phases
 	char path_name[32];
 	char dump_dir[1024];
 	first_person_camera_t base;
@@ -2841,6 +2953,13 @@ int main(int argc, char** argv) {
 		app.render_settings.animate_noise = (na && atoi(na) == 0) ? VK_FALSE : VK_TRUE;
 		run.base = app.scene_specification.camera;
 		run.base.rotate_camera = 0;
+		// Fast dumps: low (still lossless) PNG compression, encoded on worker threads
+		stbi_write_png_compression_level = 1;
+		g_async_png = VK_TRUE;
+		run.subframes = getenv("ACCUM_SUBFRAMES") ? (uint32_t) atoi(getenv("ACCUM_SUBFRAMES")) : 1;
+		if (run.subframes < 1) run.subframes = 1;
+		g_accum_subframes = run.subframes;
+		run.accum_jitter = getenv("ACCUM_JITTER") ? atoi(getenv("ACCUM_JITTER")) : 0;
 	}
 	// Main loop
 	while (!glfwWindowShouldClose(app.swapchain.window)) {
@@ -2851,8 +2970,14 @@ int main(int argc, char** argv) {
 			if (run.active) {
 				if (run.frame >= run.max_frames) break;
 				scripted_camera(&app.scene_specification.camera, &run, run.frame);
-				// Fixed noise seed: noise is a pure function of NOISE_SEED and the frame index, identical across methods
-				app.noise_table.random_seed = run.seed + run.frame;
+				// Fixed noise seed: noise is a pure function of NOISE_SEED and the frame index, identical across methods.
+				// With ACCUM_SUBFRAMES, sub-frame s uses the seed a separate run with NOISE_SEED = seed + 1000 (s + 1) would.
+				app.noise_table.random_seed = run.seed + run.frame + (run.subframes > 1 ? 1000u * (run.sub + 1u) : 0u);
+				if (run.subframes > 1 && run.accum_jitter) {
+					uint32_t phases = (uint32_t) ceilf(8.0f / (g_render_scale * g_render_scale));
+					if (!g_dlss) phases = 8;
+					g_jitter_fixed = (int) ((run.frame + 5u * (run.sub + 1u)) % phases);
+				}
 				if (run.dump_dir[0]) {
 					char png_path[1100];
 					snprintf(png_path, sizeof(png_path), "%s/frame_%05u.png", run.dump_dir, run.frame);
@@ -2860,9 +2985,14 @@ int main(int argc, char** argv) {
 				}
 			}
 			if (render_frame(&app)) break;
-			if (run.active) ++run.frame;
+			if (run.active && ++run.sub >= run.subframes) {
+				run.sub = 0;
+				++run.frame;
+			}
 		}
 	}
+	flush_png_writes();
+	if (getenv("SCREENSHOT_PROFILE")) printf("screenshot time (s): create staging %.2f, grab+convert %.2f, store/accumulate %.2f, destroy %.2f\n", g_prof[0], g_prof[1], g_prof[2], g_prof[3]);
 	print_gpu_timing();
 	// Clean up
 	destroy_application(&app);
