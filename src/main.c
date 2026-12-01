@@ -25,8 +25,10 @@
 #include "stb_image_write.h"
 #include <stdlib.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 
 /*! GLFW callbacks do not support passing a user-defined pointer. Thus, we have
@@ -66,17 +68,21 @@ static int g_jitter_fixed = -1;
 //! with the normal render pass and linear colors. Combined with JITTER_FIXED / ACCUM_JITTER it provides anti-aliasing by averaging.
 static VkBool32 g_jitter_plain = VK_FALSE;
 static float g_dlss_jitter[2] = {0.0f, 0.0f};
-static int g_dlss_mv_sign = 1, g_dlss_jitter_sign_x = -1, g_dlss_jitter_sign_y = 1, g_dlss_depth_inverted = 0;
+static int g_dlss_mv_sign = 1;
+static int g_dlss_jitter_sign_x = -1;
+static int g_dlss_jitter_sign_y = 1;
+static int g_dlss_depth_inverted = 0;
 
 //! Halton low-discrepancy sequence
 static float halton(uint32_t index, uint32_t base) {
-	float f = 1.0f, r = 0.0f;
+	float fraction = 1.0f;
+	float result = 0.0f;
 	while (index > 0) {
-		f /= (float) base;
-		r += f * (float) (index % base);
+		fraction /= (float) base;
+		result += fraction * (float) (index % base);
 		index /= base;
 	}
-	return r;
+	return result;
 }
 
 /*! Writes the camera and lights of the given scene into its associated
@@ -288,7 +294,9 @@ void specify_default_render_settings(render_settings_t* settings) {
 static void destroy_hdr_resolve(const device_t* device);
 void destroy_render_targets(render_targets_t* render_targets, const device_t* device) {
 	destroy_hdr_resolve(device);
-	if (dlss_requested()) dlss_release_feature();
+	if (dlss_requested()) {
+		dlss_release_feature();
+	}
 	destroy_images(&render_targets->targets_allocation, device);
 	memset(render_targets, 0, sizeof(*render_targets));
 }
@@ -297,8 +305,12 @@ void destroy_render_targets(render_targets_t* render_targets, const device_t* de
 //! referred) values, so its inputs and outputs are UNORM and raw copied into
 //! the (possibly sRGB) swapchain image.
 static VkFormat unorm_counterpart(VkFormat format) {
-	if (format == VK_FORMAT_R8G8B8A8_SRGB) return VK_FORMAT_R8G8B8A8_UNORM;
-	if (format == VK_FORMAT_B8G8R8A8_SRGB) return VK_FORMAT_B8G8R8A8_UNORM;
+	if (format == VK_FORMAT_R8G8B8A8_SRGB) {
+		return VK_FORMAT_R8G8B8A8_UNORM;
+	}
+	if (format == VK_FORMAT_B8G8R8A8_SRGB) {
+		return VK_FORMAT_B8G8R8A8_UNORM;
+	}
 	return format;
 }
 
@@ -310,8 +322,12 @@ int create_render_targets(render_targets_t* targets, const device_t* device, con
 	if (g_dlss) {
 		g_render_extent.width = (uint32_t) ceilf(swapchain->extent.width * g_render_scale);
 		g_render_extent.height = (uint32_t) ceilf(swapchain->extent.height * g_render_scale);
-		if (g_render_extent.width > swapchain->extent.width) g_render_extent.width = swapchain->extent.width;
-		if (g_render_extent.height > swapchain->extent.height) g_render_extent.height = swapchain->extent.height;
+		if (g_render_extent.width > swapchain->extent.width) {
+			g_render_extent.width = swapchain->extent.width;
+		}
+		if (g_render_extent.height > swapchain->extent.height) {
+			g_render_extent.height = swapchain->extent.height;
+		}
 	}
 	VkExtent3D render_extent_3d = {g_render_extent.width, g_render_extent.height, 1};
 	VkExtent3D upscaled_extent_3d = g_dlss ? (VkExtent3D){swapchain->extent.width, swapchain->extent.height, 1} : (VkExtent3D){1, 1, 1};
@@ -1545,45 +1561,55 @@ static double g_timestamp_period_ns = 1.0;
 
 static VkBool32 gpu_timing_enabled(void) {
 	static int enabled = -1;
-	if (enabled < 0) { const char* e = getenv("GPU_TIMING"); enabled = e && atoi(e) != 0; }
+	if (enabled < 0) {
+		const char* gpu_timing_env = getenv("GPU_TIMING");
+		enabled = gpu_timing_env && atoi(gpu_timing_env) != 0;
+	}
 	return enabled ? VK_TRUE : VK_FALSE;
 }
 
 //! Reads the timestamps previously written for the given swapchain image
 static void collect_gpu_timing(const device_t* device, uint32_t swapchain_index) {
-	if (!g_timestamp_pool || swapchain_index >= 16 || !g_timestamp_valid[swapchain_index]) return;
-	uint64_t t[2];
-	if (vkGetQueryPoolResults(device->device, g_timestamp_pool, 2 * swapchain_index, 2, sizeof(t), t, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS
+	if (!g_timestamp_pool || swapchain_index >= 16 || !g_timestamp_valid[swapchain_index]) {
+		return;
+	}
+	uint64_t timestamps[2];
+	if (vkGetQueryPoolResults(device->device, g_timestamp_pool, 2 * swapchain_index, 2, sizeof(timestamps), timestamps, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS
 		&& g_gpu_ms_count < COUNT_OF(g_gpu_ms))
 	{
 		g_gpu_frame_of_ms[g_gpu_ms_count] = g_timestamp_frame[swapchain_index];
-		g_gpu_ms[g_gpu_ms_count++] = (double) (t[1] - t[0]) * g_timestamp_period_ns * 1.0e-6;
+		g_gpu_ms[g_gpu_ms_count++] = (double) (timestamps[1] - timestamps[0]) * g_timestamp_period_ns * 1.0e-6;
 	}
 	g_timestamp_valid[swapchain_index] = VK_FALSE;
 }
 
 static int compare_doubles(const void* a, const void* b) {
-	double x = *(const double*) a, y = *(const double*) b;
-	return (x > y) - (x < y);
+	double first = *(const double*) a;
+	double second = *(const double*) b;
+	return (first > second) - (first < second);
 }
 
 //! Prints the median GPU frame time over all recorded frames, ignoring the first few
 static void print_gpu_timing(void) {
-	if (!gpu_timing_enabled() || g_gpu_ms_count < 8) return;
+	if (!gpu_timing_enabled() || g_gpu_ms_count < 8) {
+		return;
+	}
 	// Optional per-frame log (frame index, GPU ms) before sorting
 	if (getenv("GPU_TIMING_LOG")) {
-		FILE* log = fopen(getenv("GPU_TIMING_LOG"), "w");
-		if (log) {
-			fprintf(log, "frame,gpu_ms\n");
-			for (uint32_t i = 0; i != g_gpu_ms_count; ++i) fprintf(log, "%u,%.5f\n", g_gpu_frame_of_ms[i], g_gpu_ms[i]);
-			fclose(log);
+		FILE* log_file = fopen(getenv("GPU_TIMING_LOG"), "w");
+		if (log_file) {
+			fprintf(log_file, "frame,gpu_ms\n");
+			for (uint32_t i = 0; i != g_gpu_ms_count; ++i) {
+				fprintf(log_file, "%u,%.5f\n", g_gpu_frame_of_ms[i], g_gpu_ms[i]);
+			}
+			fclose(log_file);
 		}
 	}
 	uint32_t skip = 5;
-	double* first = g_gpu_ms + skip;
-	uint32_t n = g_gpu_ms_count - skip;
-	qsort(first, n, sizeof(double), compare_doubles);
-	printf("GPU_MS %.4f\n", first[n / 2]);
+	double* first_timing = g_gpu_ms + skip;
+	uint32_t timing_count = g_gpu_ms_count - skip;
+	qsort(first_timing, timing_count, sizeof(double), compare_doubles);
+	printf("GPU_MS %.4f\n", first_timing[timing_count / 2]);
 }
 
 
@@ -1593,14 +1619,18 @@ static shader_t g_hdr_resolve_shader = {0};
 static VkBool32 g_hdr_resolve_ready = VK_FALSE;
 
 static void destroy_hdr_resolve(const device_t* device) {
-	if (!g_hdr_resolve_ready) return;
+	if (!g_hdr_resolve_ready) {
+		return;
+	}
 	destroy_pipeline_with_bindings(&g_hdr_resolve, device);
 	destroy_shader(&g_hdr_resolve_shader, device);
 	g_hdr_resolve_ready = VK_FALSE;
 }
 
-static int create_hdr_resolve(const device_t* device, const render_targets_t* rt) {
-	if (g_hdr_resolve_ready) return 0;
+static int create_hdr_resolve(const device_t* device, const render_targets_t* render_targets) {
+	if (g_hdr_resolve_ready) {
+		return 0;
+	}
 	VkDescriptorSetLayoutBinding bindings[2] = {
 		{.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
 		{.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
@@ -1609,12 +1639,16 @@ static int create_hdr_resolve(const device_t* device, const render_targets_t* rt
 		.stage_flags = VK_SHADER_STAGE_COMPUTE_BIT, .min_descriptor_count = 1,
 		.binding_count = 2, .bindings = bindings,
 	};
-	if (create_descriptor_sets(&g_hdr_resolve, device, &request, rt->duplicate_count)) return 1;
+	if (create_descriptor_sets(&g_hdr_resolve, device, &request, render_targets->duplicate_count)) {
+		return 1;
+	}
 	shader_request_t shader_request = {
 		.shader_file_path = "src/shaders/hdr_to_display.comp.glsl",
 		.include_path = "src/shaders", .entry_point = "main", .stage = VK_SHADER_STAGE_COMPUTE_BIT,
 	};
-	if (compile_glsl_shader_with_second_chance(&g_hdr_resolve_shader, device, &shader_request)) return 1;
+	if (compile_glsl_shader_with_second_chance(&g_hdr_resolve_shader, device, &shader_request)) {
+		return 1;
+	}
 	VkComputePipelineCreateInfo pipeline_info = {
 		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
 		.stage = {
@@ -1623,18 +1657,22 @@ static int create_hdr_resolve(const device_t* device, const render_targets_t* rt
 		},
 		.layout = g_hdr_resolve.pipeline_layout,
 	};
-	if (vkCreateComputePipelines(device->device, NULL, 1, &pipeline_info, NULL, &g_hdr_resolve.pipeline)) return 1;
-	for (uint32_t i = 0; i != rt->duplicate_count; ++i) {
+	if (vkCreateComputePipelines(device->device, NULL, 1, &pipeline_info, NULL, &g_hdr_resolve.pipeline)) {
+		return 1;
+	}
+	for (uint32_t i = 0; i != render_targets->duplicate_count; ++i) {
 		VkDescriptorImageInfo infos[2] = {
-			{.imageView = rt->targets[i].hdr_output.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
-			{.imageView = rt->targets[i].upscaled_color.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+			{.imageView = render_targets->targets[i].hdr_output.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+			{.imageView = render_targets->targets[i].upscaled_color.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
 		};
 		VkWriteDescriptorSet writes[2] = {
 			{.dstBinding = 0, .pImageInfo = &infos[0]},
 			{.dstBinding = 1, .pImageInfo = &infos[1]},
 		};
 		complete_descriptor_set_write(2, writes, &request);
-		for (uint32_t j = 0; j != 2; ++j) writes[j].dstSet = g_hdr_resolve.descriptor_sets[i];
+		for (uint32_t j = 0; j != 2; ++j) {
+			writes[j].dstSet = g_hdr_resolve.descriptor_sets[i];
+		}
 		vkUpdateDescriptorSets(device->device, 2, writes, 0, NULL);
 	}
 	g_hdr_resolve_ready = VK_TRUE;
@@ -1643,12 +1681,12 @@ static int create_hdr_resolve(const device_t* device, const render_targets_t* rt
 
 //! Records the DLSS upscaling pass and copies its result to the swapchain image
 int record_dlss_commands(VkCommandBuffer cmd, application_t* app, uint32_t swapchain_index) {
-	const render_targets_t* rt = &app->render_targets;
-	image_t* depth = &rt->targets[swapchain_index].depth_buffer;
-	image_t* mv = &rt->targets[swapchain_index].motion_vectors;
-	image_t* color = &rt->targets[swapchain_index].low_res_color;
-	image_t* output = &rt->targets[swapchain_index].upscaled_color;
-	image_t* hdr = &rt->targets[swapchain_index].hdr_output;
+	const render_targets_t* render_targets = &app->render_targets;
+	image_t* depth = &render_targets->targets[swapchain_index].depth_buffer;
+	image_t* mv = &render_targets->targets[swapchain_index].motion_vectors;
+	image_t* color = &render_targets->targets[swapchain_index].low_res_color;
+	image_t* output = &render_targets->targets[swapchain_index].upscaled_color;
+	image_t* hdr = &render_targets->targets[swapchain_index].hdr_output;
 	VkImage swapchain_image = app->swapchain.images[swapchain_index];
 	VkImageSubresourceRange color_range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 	VkImageSubresourceRange depth_range = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
@@ -1749,10 +1787,14 @@ int record_dlss_commands(VkCommandBuffer cmd, application_t* app, uint32_t swapc
 		.reset = g_dlss_frame == 0,
 		.depth_inverted = g_dlss_depth_inverted,
 	};
-	if (dlss_evaluate(cmd, &eval)) return 1;
+	if (dlss_evaluate(cmd, &eval)) {
+		return 1;
+	}
 	if (g_hdr) {
 		// Convert the HDR result to display values in the upscaled color image
-		if (create_hdr_resolve(&app->device, rt)) return 1;
+		if (create_hdr_resolve(&app->device, render_targets)) {
+			return 1;
+		}
 		VkImageMemoryBarrier hdr_barriers[2] = {
 			{
 				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -1826,12 +1868,12 @@ int record_render_frame_commands(VkCommandBuffer cmd, application_t* app, uint32
 	}
 	if (gpu_timing_enabled() && swapchain_index < 16) {
 		if (!g_timestamp_pool) {
-			VkPhysicalDeviceProperties props;
-			vkGetPhysicalDeviceProperties(device->physical_device, &props);
-			g_timestamp_period_ns = props.limits.timestampPeriod;
+			VkPhysicalDeviceProperties properties;
+			vkGetPhysicalDeviceProperties(device->physical_device, &properties);
+			g_timestamp_period_ns = properties.limits.timestampPeriod;
 			g_timestamp_pool_size = 2 * 16;
-			VkQueryPoolCreateInfo qp = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = g_timestamp_pool_size};
-			vkCreateQueryPool(device->device, &qp, NULL, &g_timestamp_pool);
+			VkQueryPoolCreateInfo query_pool_info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = g_timestamp_pool_size};
+			vkCreateQueryPool(device->device, &query_pool_info, NULL, &g_timestamp_pool);
 		}
 		vkCmdResetQueryPool(cmd, g_timestamp_pool, 2 * swapchain_index, 2);
 		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_timestamp_pool, 2 * swapchain_index);
@@ -2044,29 +2086,43 @@ int create_screenshot_staging_buffers(screenshot_t* screenshot, const swapchain_
 //! Helper for implement_screenshot(). More precisely, it copies contents of
 //! the swapchain image first to the staging image and then to the appropriate
 //! part of the LDR buffer.
-#include <time.h>
 static double g_prof[4] = {0, 0, 0, 0};
-static double prof_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
+static double prof_now(void) {
+	struct timespec time;
+	clock_gettime(CLOCK_MONOTONIC, &time);
+	return time.tv_sec + 1e-9 * time.tv_nsec;
+}
 
-//! ---- Fast frame dumps for scripted runs ----
+//! Fast frame dumps for scripted runs
 //! PNG encoding is the bottleneck of dumped runs, so scripted runs use a low compression level (still lossless) and
 //! encode on worker threads. ACCUM_SUBFRAMES=N renders N sub-frames (different noise seeds, optionally different jitter
 //! phases) per output frame and writes only their average (computed in linear light), which replaces writing and
 //! averaging N separate runs.
-#include <pthread.h>
-typedef struct png_job_s { char* path; uint8_t* data; int width, height; } png_job_t;
+typedef struct png_job_s {
+	char* path;
+	uint8_t* data;
+	int width;
+	int height;
+} png_job_t;
 #define PNG_QUEUE_SIZE 8
 static png_job_t g_png_queue[PNG_QUEUE_SIZE];
-static int g_png_head = 0, g_png_count = 0, g_png_pending = 0, g_png_threads_started = 0;
+static int g_png_head = 0;
+static int g_png_count = 0;
+static int g_png_pending = 0;
+static int g_png_threads_started = 0;
 static pthread_mutex_t g_png_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_png_not_empty = PTHREAD_COND_INITIALIZER, g_png_not_full = PTHREAD_COND_INITIALIZER, g_png_idle = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_png_not_empty = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_png_not_full = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_png_idle = PTHREAD_COND_INITIALIZER;
 static VkBool32 g_async_png = VK_FALSE;
 
 static void* png_worker(void* unused) {
 	(void) unused;
 	for (;;) {
 		pthread_mutex_lock(&g_png_mutex);
-		while (g_png_count == 0) pthread_cond_wait(&g_png_not_empty, &g_png_mutex);
+		while (g_png_count == 0) {
+			pthread_cond_wait(&g_png_not_empty, &g_png_mutex);
+		}
 		png_job_t job = g_png_queue[g_png_head];
 		g_png_head = (g_png_head + 1) % PNG_QUEUE_SIZE;
 		--g_png_count;
@@ -2077,7 +2133,9 @@ static void* png_worker(void* unused) {
 		free(job.path);
 		free(job.data);
 		pthread_mutex_lock(&g_png_mutex);
-		if (--g_png_pending == 0) pthread_cond_broadcast(&g_png_idle);
+		if (--g_png_pending == 0) {
+			pthread_cond_broadcast(&g_png_idle);
+		}
 		pthread_mutex_unlock(&g_png_mutex);
 	}
 	return NULL;
@@ -2096,7 +2154,9 @@ static void write_png_async(const char* path, const uint8_t* rgb, int width, int
 	png_job_t job = {copy_string(path), malloc((size_t) width * height * 3), width, height};
 	memcpy(job.data, rgb, (size_t) width * height * 3);
 	pthread_mutex_lock(&g_png_mutex);
-	while (g_png_count == PNG_QUEUE_SIZE) pthread_cond_wait(&g_png_not_full, &g_png_mutex);
+	while (g_png_count == PNG_QUEUE_SIZE) {
+		pthread_cond_wait(&g_png_not_full, &g_png_mutex);
+	}
 	g_png_queue[(g_png_head + g_png_count) % PNG_QUEUE_SIZE] = job;
 	++g_png_count;
 	++g_png_pending;
@@ -2106,11 +2166,14 @@ static void write_png_async(const char* path, const uint8_t* rgb, int width, int
 
 static void flush_png_writes(void) {
 	pthread_mutex_lock(&g_png_mutex);
-	while (g_png_pending != 0) pthread_cond_wait(&g_png_idle, &g_png_mutex);
+	while (g_png_pending != 0) {
+		pthread_cond_wait(&g_png_idle, &g_png_mutex);
+	}
 	pthread_mutex_unlock(&g_png_mutex);
 }
 
-static uint32_t g_accum_subframes = 1, g_accum_count = 0;
+static uint32_t g_accum_subframes = 1;
+static uint32_t g_accum_count = 0;
 static float* g_accum = NULL;
 static float g_srgb_to_linear[256];
 
@@ -2123,8 +2186,12 @@ static void accumulate_and_maybe_write(const char* path, const uint8_t* rgb, int
 			g_srgb_to_linear[i] = (v <= 0.04045f) ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
 		}
 	}
-	for (size_t i = 0; i != n; ++i) g_accum[i] += g_srgb_to_linear[rgb[i]];
-	if (++g_accum_count < g_accum_subframes) return;
+	for (size_t i = 0; i != n; ++i) {
+		g_accum[i] += g_srgb_to_linear[rgb[i]];
+	}
+	if (++g_accum_count < g_accum_subframes) {
+		return;
+	}
 	uint8_t* out = malloc(n);
 	float inv = 1.0f / (float) g_accum_subframes;
 	for (size_t i = 0; i != n; ++i) {
@@ -2328,7 +2395,9 @@ int implement_screenshot(screenshot_t* screenshot, const swapchain_t* swapchain,
 void destroy_application(application_t* app) {
 	if(app->device.device)
 		vkDeviceWaitIdle(app->device.device);
-	if (dlss_requested() && app->device.device) dlss_shutdown(app->device.device);
+	if (dlss_requested() && app->device.device) {
+		dlss_shutdown(app->device.device);
+	}
 	destroy_frame_queue(&app->frame_queue, &app->device);
 	destroy_interface_pass(&app->interface_pass, &app->device);
 	destroy_shading_pass(&app->shading_pass, &app->device);
@@ -2454,19 +2523,39 @@ int startup_application(application_t* app, int experiment_index, bool_override_
 	const char application_internal_name[] = "vulkan_renderer";
 	// DLSS baseline requested?
 	g_dlss = upscaler_requested() ? VK_TRUE : VK_FALSE;
-	if (getenv("JITTER_OFFSET")) g_jitter_offset = (uint32_t) atoi(getenv("JITTER_OFFSET"));
-	if (getenv("JITTER_FIXED")) g_jitter_fixed = atoi(getenv("JITTER_FIXED"));
-	if (getenv("JITTER_PLAIN") && atoi(getenv("JITTER_PLAIN"))) g_jitter_plain = VK_TRUE;
+	if (getenv("JITTER_OFFSET")) {
+		g_jitter_offset = (uint32_t) atoi(getenv("JITTER_OFFSET"));
+	}
+	if (getenv("JITTER_FIXED")) {
+		g_jitter_fixed = atoi(getenv("JITTER_FIXED"));
+	}
+	if (getenv("JITTER_PLAIN") && atoi(getenv("JITTER_PLAIN"))) {
+		g_jitter_plain = VK_TRUE;
+	}
 	g_hdr = (dlss_requested() && !(getenv("UPSCALER_LDR") && atoi(getenv("UPSCALER_LDR")))) ? VK_TRUE : VK_FALSE;
 	if (g_dlss) {
-		const char* e;
-		if ((e = getenv("DLSS_SCALE"))) g_render_scale = (float) atof(e);
-		if (g_render_scale < 0.3f) g_render_scale = 0.3f;
-		if (g_render_scale > 1.0f) g_render_scale = 1.0f;
-		if ((e = getenv("DLSS_MV_SIGN"))) g_dlss_mv_sign = atoi(e);
-		if ((e = getenv("DLSS_JITTER_SIGN_X"))) g_dlss_jitter_sign_x = atoi(e);
-		if ((e = getenv("DLSS_JITTER_SIGN_Y"))) g_dlss_jitter_sign_y = atoi(e);
-		if ((e = getenv("DLSS_DEPTH_INVERTED"))) g_dlss_depth_inverted = atoi(e);
+		const char* env_value;
+		if ((env_value = getenv("DLSS_SCALE"))) {
+			g_render_scale = (float) atof(env_value);
+		}
+		if (g_render_scale < 0.3f) {
+			g_render_scale = 0.3f;
+		}
+		if (g_render_scale > 1.0f) {
+			g_render_scale = 1.0f;
+		}
+		if ((env_value = getenv("DLSS_MV_SIGN"))) {
+			g_dlss_mv_sign = atoi(env_value);
+		}
+		if ((env_value = getenv("DLSS_JITTER_SIGN_X"))) {
+			g_dlss_jitter_sign_x = atoi(env_value);
+		}
+		if ((env_value = getenv("DLSS_JITTER_SIGN_Y"))) {
+			g_dlss_jitter_sign_y = atoi(env_value);
+		}
+		if ((env_value = getenv("DLSS_DEPTH_INVERTED"))) {
+			g_dlss_depth_inverted = atoi(env_value);
+		}
 	}
 	// Create the device
 	if (create_vulkan_device(&app->device, application_internal_name, 0, VK_TRUE)) {
@@ -2499,7 +2588,9 @@ int startup_application(application_t* app, int experiment_index, bool_override_
 		specify_default_render_settings(&app->render_settings);
 	}
 	// Experiment override of the number of shading samples per pixel (used for low-noise references)
-	if (getenv("SAMPLE_COUNT") && atoi(getenv("SAMPLE_COUNT")) > 0) app->render_settings.sample_count = (uint32_t) atoi(getenv("SAMPLE_COUNT"));
+	if (getenv("SAMPLE_COUNT") && atoi(getenv("SAMPLE_COUNT")) > 0) {
+		app->render_settings.sample_count = (uint32_t) atoi(getenv("SAMPLE_COUNT"));
+	}
 	app->render_settings.trace_shadow_rays &= app->device.ray_tracing_supported;
 	// Create the swapchain
 	if (create_or_resize_swapchain(&app->swapchain, &app->device, VK_FALSE, application_display_name, 1920, 1080, app->render_settings.v_sync)) {
@@ -2710,8 +2801,12 @@ void write_constants(void* data, application_t* app) {
 	get_world_to_projection_space(constants.world_to_projection_space, camera, get_aspect_ratio(&app->swapchain));
 	// Unjittered and previous transforms for motion vectors; jitter for DLSS
 	memcpy(constants.unjittered_world_to_projection_space, constants.world_to_projection_space, sizeof(constants.world_to_projection_space));
-	if (g_have_previous_matrix) memcpy(constants.previous_world_to_projection_space, g_previous_unjittered_world_to_projection, sizeof(constants.world_to_projection_space));
-	else memcpy(constants.previous_world_to_projection_space, constants.world_to_projection_space, sizeof(constants.world_to_projection_space));
+	if (g_have_previous_matrix) {
+		memcpy(constants.previous_world_to_projection_space, g_previous_unjittered_world_to_projection, sizeof(constants.world_to_projection_space));
+	}
+	else {
+		memcpy(constants.previous_world_to_projection_space, constants.world_to_projection_space, sizeof(constants.world_to_projection_space));
+	}
 	memcpy(g_previous_unjittered_world_to_projection, constants.world_to_projection_space, sizeof(constants.world_to_projection_space));
 	g_have_previous_matrix = VK_TRUE;
 	float jitter_ndc[2] = {0.0f, 0.0f};
@@ -2822,7 +2917,9 @@ int render_frame(application_t* app) {
 			return 1;
 		}
 	}
-	if (gpu_timing_enabled() && workload->used) collect_gpu_timing(&app->device, swapchain_index);
+	if (gpu_timing_enabled() && workload->used) {
+		collect_gpu_timing(&app->device, swapchain_index);
+	}
 	workload->used = VK_TRUE;
 	// Update the constant buffer
 	write_constants((char*) app->constant_buffers.data + app->constant_buffers.buffers.buffers[swapchain_index].offset, app);
@@ -2878,45 +2975,70 @@ int render_frame(application_t* app) {
 //! a pure function of the frame index.
 typedef struct scripted_run_s {
 	int active;
-	uint32_t frame, max_frames, seed;
-	uint32_t sub, subframes;   //!< ACCUM_SUBFRAMES: sub-frames averaged into each output frame
-	int accum_jitter;          //!< ACCUM_JITTER=1: sub-frame s uses Halton phase (frame + 5 (s + 1)) % phases
+	uint32_t frame;
+	uint32_t max_frames;
+	uint32_t seed;
+	//! Sub-frames averaged into each output frame (ACCUM_SUBFRAMES)
+	uint32_t sub;
+	uint32_t subframes;
+	//! With ACCUM_JITTER=1, sub-frame s uses Halton phase (frame + 5 (s + 1)) % phases
+	int accum_jitter;
 	char path_name[32];
 	char dump_dir[1024];
 	first_person_camera_t base;
 } scripted_run_t;
 
 //! Distance in meters moved after the given number of frames of a segment
-static float scripted_distance(const char* name, uint32_t f) {
-	const float slow = 0.01f;
-	if (strcmp(name, "stop_and_go") == 0) return slow * 5.0f * ((f / 60) * 30 + (f % 60 < 30 ? f % 60 : 30));
-	return slow * (float) f;
+static float scripted_distance(const char* name, uint32_t frame_in_segment) {
+	const float slow_speed = 0.01f;
+	if (strcmp(name, "stop_and_go") == 0) {
+		return slow_speed * 5.0f * ((frame_in_segment / 60) * 30 + (frame_in_segment % 60 < 30 ? frame_in_segment % 60 : 30));
+	}
+	return slow_speed * (float) frame_in_segment;
 }
 
 //! Sets the camera for the given frame index relative to the base pose
-static void scripted_camera(first_person_camera_t* cam, const scripted_run_t* run, uint32_t frame) {
-	*cam = run->base;
+static void scripted_camera(first_person_camera_t* camera, const scripted_run_t* run, uint32_t frame) {
+	*camera = run->base;
 	const char* name = run->path_name;
-	float dist = 0.0f, pan = 0.0f;
-	if (strcmp(name, "slow_translate") == 0 || strcmp(name, "stop_and_go") == 0) dist = scripted_distance(name, frame);
-	else if (strcmp(name, "fast_pan") == 0) pan = 0.03f * (float) frame;
+	float distance = 0.0f;
+	float pan = 0.0f;
+	if (strcmp(name, "slow_translate") == 0 || strcmp(name, "stop_and_go") == 0) {
+		distance = scripted_distance(name, frame);
+	}
+	else if (strcmp(name, "fast_pan") == 0) {
+		pan = 0.03f * (float) frame;
+	}
 	else if (strcmp(name, "mixed") == 0) {
 		// 200-frame segments: slow translate, fast pan, stop-and-go, repeating
-		uint32_t seg = frame / 200, f = frame % 200;
-		for (uint32_t i = 0; i < seg; ++i) {
-			if (i % 3 == 0) dist += scripted_distance("slow_translate", 200);
-			else if (i % 3 == 1) pan += 0.03f * 200.0f;
-			else dist += scripted_distance("stop_and_go", 200);
+		uint32_t segment = frame / 200;
+		uint32_t frame_in_segment = frame % 200;
+		for (uint32_t i = 0; i < segment; ++i) {
+			if (i % 3 == 0) {
+				distance += scripted_distance("slow_translate", 200);
+			}
+			else if (i % 3 == 1) {
+				pan += 0.03f * 200.0f;
+			}
+			else {
+				distance += scripted_distance("stop_and_go", 200);
+			}
 		}
-		if (seg % 3 == 0) dist += scripted_distance("slow_translate", f);
-		else if (seg % 3 == 1) pan += 0.03f * (float) f;
-		else dist += scripted_distance("stop_and_go", f);
+		if (segment % 3 == 0) {
+			distance += scripted_distance("slow_translate", frame_in_segment);
+		}
+		else if (segment % 3 == 1) {
+			pan += 0.03f * (float) frame_in_segment;
+		}
+		else {
+			distance += scripted_distance("stop_and_go", frame_in_segment);
+		}
 	}
 	// Translate along the camera's horizontal forward direction at frame 0
-	float rz = run->base.rotation_z;
-	cam->position_world_space[0] += dist * -sinf(rz);
-	cam->position_world_space[1] += dist * cosf(rz);
-	cam->rotation_z += pan;
+	float base_rotation_z = run->base.rotation_z;
+	camera->position_world_space[0] += distance * -sinf(base_rotation_z);
+	camera->position_world_space[1] += distance * cosf(base_rotation_z);
+	camera->rotation_z += pan;
 }
 
 
@@ -2954,15 +3076,17 @@ int main(int argc, char** argv) {
 		// Animate the noise so that it is a deterministic function of NOISE_SEED and the frame index (as in
 		// real-time applications). With static noise, all methods would share one fixed screen-space pattern, which
 		// favors methods that render on the same pixel grid as the reference. NOISE_ANIMATE=0 restores static noise.
-		const char* na = getenv("NOISE_ANIMATE");
-		app.render_settings.animate_noise = (na && atoi(na) == 0) ? VK_FALSE : VK_TRUE;
+		const char* noise_animate = getenv("NOISE_ANIMATE");
+		app.render_settings.animate_noise = (noise_animate && atoi(noise_animate) == 0) ? VK_FALSE : VK_TRUE;
 		run.base = app.scene_specification.camera;
 		run.base.rotate_camera = 0;
 		// Fast dumps: low (still lossless) PNG compression, encoded on worker threads
 		stbi_write_png_compression_level = 1;
 		g_async_png = VK_TRUE;
 		run.subframes = getenv("ACCUM_SUBFRAMES") ? (uint32_t) atoi(getenv("ACCUM_SUBFRAMES")) : 1;
-		if (run.subframes < 1) run.subframes = 1;
+		if (run.subframes < 1) {
+			run.subframes = 1;
+		}
 		g_accum_subframes = run.subframes;
 		run.accum_jitter = getenv("ACCUM_JITTER") ? atoi(getenv("ACCUM_JITTER")) : 0;
 	}
@@ -2973,14 +3097,18 @@ int main(int argc, char** argv) {
 		if (app.swapchain.swapchain) {
 			if (handle_frame_input(&app)) break;
 			if (run.active) {
-				if (run.frame >= run.max_frames) break;
+				if (run.frame >= run.max_frames) {
+					break;
+				}
 				scripted_camera(&app.scene_specification.camera, &run, run.frame);
 				// Fixed noise seed: noise is a pure function of NOISE_SEED and the frame index, identical across methods.
 				// With ACCUM_SUBFRAMES, sub-frame s uses the seed a separate run with NOISE_SEED = seed + 1000 (s + 1) would.
 				app.noise_table.random_seed = run.seed + run.frame + (run.subframes > 1 ? 1000u * (run.sub + 1u) : 0u);
 				if (run.subframes > 1 && run.accum_jitter) {
 					uint32_t phases = (uint32_t) ceilf(8.0f / (g_render_scale * g_render_scale));
-					if (!g_dlss) phases = 8;
+					if (!g_dlss) {
+						phases = 8;
+					}
 					g_jitter_fixed = (int) ((run.frame + 5u * (run.sub + 1u)) % phases);
 				}
 				if (run.dump_dir[0]) {
@@ -2997,7 +3125,9 @@ int main(int argc, char** argv) {
 		}
 	}
 	flush_png_writes();
-	if (getenv("SCREENSHOT_PROFILE")) printf("screenshot time (s): create staging %.2f, grab+convert %.2f, store/accumulate %.2f, destroy %.2f\n", g_prof[0], g_prof[1], g_prof[2], g_prof[3]);
+	if (getenv("SCREENSHOT_PROFILE")) {
+		printf("screenshot time (s): create staging %.2f, grab+convert %.2f, store/accumulate %.2f, destroy %.2f\n", g_prof[0], g_prof[1], g_prof[2], g_prof[3]);
+	}
 	print_gpu_timing();
 	// Clean up
 	destroy_application(&app);

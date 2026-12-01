@@ -176,8 +176,12 @@ int create_vulkan_device(device_t* device, const char* application_internal_name
 	for (uint32_t i = 0; i != ngx_device_count; ++i) {
 		VkBool32 present = VK_FALSE;
 		for (uint32_t j = 0; j != device->device_extension_count; ++j)
-			if (strcmp(device->device_extension_names[j], ngx_device_names[i]) == 0) present = VK_TRUE;
-		if (!present) device->device_extension_names[device->device_extension_count++] = ngx_device_names[i];
+			if (strcmp(device->device_extension_names[j], ngx_device_names[i]) == 0) {
+				present = VK_TRUE;
+			}
+		if (!present) {
+			device->device_extension_names[device->device_extension_count++] = ngx_device_names[i];
+		}
 	}
 	// Create a device
 	float queue_priorities[1] = { 0.0f };

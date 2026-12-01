@@ -7,15 +7,15 @@
 
 //! True if the DLSS upscaler baseline was requested through UPSCALER=dlss
 static inline int dlss_requested(void) {
-	const char* e = getenv("UPSCALER");
-	return e && strcmp(e, "dlss") == 0;
+	const char* upscaler = getenv("UPSCALER");
+	return upscaler && strcmp(upscaler, "dlss") == 0;
 }
 
 //! True for any half-resolution upscaling mode: UPSCALER=dlss or UPSCALER=bilinear
 //! (the same half-resolution jittered render, but upscaled with plain bilinear filtering)
 static inline int upscaler_requested(void) {
-	const char* e = getenv("UPSCALER");
-	return e && (strcmp(e, "dlss") == 0 || strcmp(e, "bilinear") == 0);
+	const char* upscaler = getenv("UPSCALER");
+	return upscaler && (strcmp(upscaler, "dlss") == 0 || strcmp(upscaler, "bilinear") == 0);
 }
 
 #ifdef __cplusplus
@@ -27,15 +27,21 @@ typedef struct dlss_image_s {
 	VkImageView view;
 	VkFormat format;
 	VkImageAspectFlags aspect;
-	uint32_t width, height;
+	uint32_t width;
+	uint32_t height;
 } dlss_image_t;
 
 typedef struct dlss_eval_s {
-	dlss_image_t color, depth, motion_vectors, output;
+	dlss_image_t color;
+	dlss_image_t depth;
+	dlss_image_t motion_vectors;
+	dlss_image_t output;
 	//! Sub-pixel jitter applied to the projection in render-resolution pixels
-	float jitter_x, jitter_y;
+	float jitter_x;
+	float jitter_y;
 	//! Scale applied to motion vectors to convert them to render-resolution pixels
-	float mv_scale_x, mv_scale_y;
+	float mv_scale_x;
+	float mv_scale_y;
 	int reset;
 	int depth_inverted;
 } dlss_eval_t;
