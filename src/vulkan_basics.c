@@ -306,6 +306,14 @@ int create_or_resize_swapchain(swapchain_t* swapchain, const device_t* device, V
 	}
 	else {
 		glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+		// Scripted benchmark runs can keep the window unmapped (HIDDEN_WINDOW=1): the desktop session never sees it, so
+		// it cannot be resized or tiled by the window manager mid-run, and window manager / panel races are avoided.
+		if (getenv("HIDDEN_WINDOW") && atoi(getenv("HIDDEN_WINDOW"))) {
+			glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+			// Without a window manager constraining it, use the size the benchmark references were rendered at
+			width = 1920;
+			height = 1015;
+		}
 		swapchain->window = glfwCreateWindow(width, height, application_display_name, NULL, NULL);
 		if (!swapchain->window) {
 			printf("Window creation with GLFW failed.\n");
