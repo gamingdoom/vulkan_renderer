@@ -2257,6 +2257,8 @@ int startup_application(application_t* app, int experiment_index, bool_override_
 		specify_default_scene(&app->scene_specification);
 		specify_default_render_settings(&app->render_settings);
 	}
+	// Experiment override of the number of shading samples per pixel (used for low-noise references)
+	if (getenv("SAMPLE_COUNT") && atoi(getenv("SAMPLE_COUNT")) > 0) app->render_settings.sample_count = (uint32_t) atoi(getenv("SAMPLE_COUNT"));
 	app->render_settings.trace_shadow_rays &= app->device.ray_tracing_supported;
 	// Create the swapchain
 	if (create_or_resize_swapchain(&app->swapchain, &app->device, VK_FALSE, application_display_name, 1920, 1080, app->render_settings.v_sync)) {
