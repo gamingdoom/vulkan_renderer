@@ -52,6 +52,8 @@ const char* const g_scene_paths[][4] = {
 static VkBool32 g_dlss = VK_FALSE;
 static VkExtent2D g_render_extent = {0, 0};
 static float g_render_scale = 0.5f;
+//! Feed DLSS linear HDR color (exposure applied, no encoding) instead of encoded LDR. UPSCALER_LDR=1 disables.
+static VkBool32 g_hdr = VK_FALSE;
 static float g_previous_unjittered_world_to_projection[4][4];
 static VkBool32 g_have_previous_matrix = VK_FALSE;
 static uint32_t g_dlss_frame = 0;
@@ -275,7 +277,10 @@ void specify_default_render_settings(render_settings_t* settings) {
 
 
 //! Frees objects and zeros
+static void destroy_hdr_resolve(const device_t* device);
 void destroy_render_targets(render_targets_t* render_targets, const device_t* device) {
+	destroy_hdr_resolve(device);
+	if (dlss_requested()) dlss_release_feature();
 	destroy_images(&render_targets->targets_allocation, device);
 	memset(render_targets, 0, sizeof(*render_targets));
 }
@@ -360,7 +365,7 @@ int create_render_targets(render_targets_t* targets, const device_t* device, con
 			.image_info = {
 				.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
 				.imageType = VK_IMAGE_TYPE_2D,
-				.format = unorm_counterpart(swapchain->format),
+				.format = g_hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : unorm_counterpart(swapchain->format),
 				.extent = dlss_render_extent_3d,
 				.mipLevels = 1, .arrayLayers = 1, .samples = 1,
 				.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
@@ -379,6 +384,21 @@ int create_render_targets(render_targets_t* targets, const device_t* device, con
 				.extent = upscaled_extent_3d,
 				.mipLevels = 1, .arrayLayers = 1, .samples = 1,
 				.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+			},
+			.view_info = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+				.viewType = VK_IMAGE_VIEW_TYPE_2D,
+				.subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT}
+			}
+		},
+		{// HDR output of DLSS (DLSS only; 1x1 otherwise)
+			.image_info = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+				.imageType = VK_IMAGE_TYPE_2D,
+				.format = VK_FORMAT_R16G16B16A16_SFLOAT,
+				.extent = upscaled_extent_3d,
+				.mipLevels = 1, .arrayLayers = 1, .samples = 1,
+				.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
 			},
 			.view_info = {
 				.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -889,6 +909,7 @@ int create_shading_pass(shading_pass_t* pass, application_t* app)
 		format_uint("ERROR_DISPLAY_SPECULAR=%u", error_display_specular),
 		format_uint("ERROR_INDEX=%u", error_index),
 		format_uint("OUTPUT_LINEAR_RGB=%u", output_linear_rgb),
+		format_uint("OUTPUT_HDR=%u", g_hdr ? 1u : 0u),
 	};
 	// Compile a fragment shader
 	shader_request_t fragment_shader_request = {
@@ -1350,7 +1371,7 @@ int create_render_pass(render_pass_t* pass, const device_t* device, const swapch
 			.finalLayout = VK_IMAGE_LAYOUT_GENERAL
 		},
 		{ // 2 - Swapchain image (or low resolution color for DLSS)
-			.format = g_dlss ? unorm_counterpart(swapchain->format) : swapchain->format,
+			.format = g_dlss ? (g_hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : unorm_counterpart(swapchain->format)) : swapchain->format,
 			.samples = VK_SAMPLE_COUNT_1_BIT,
 			.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 			.storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -1508,6 +1529,9 @@ static uint32_t g_timestamp_pool_size = 0;
 static VkBool32 g_timestamp_valid[16];
 static double g_gpu_ms[65536];
 static uint32_t g_gpu_ms_count = 0;
+static uint32_t g_gpu_frame_of_ms[65536];
+static uint32_t g_timestamp_frame[16];
+static uint32_t g_record_counter = 0;
 static double g_timestamp_period_ns = 1.0;
 
 static VkBool32 gpu_timing_enabled(void) {
@@ -1522,7 +1546,10 @@ static void collect_gpu_timing(const device_t* device, uint32_t swapchain_index)
 	uint64_t t[2];
 	if (vkGetQueryPoolResults(device->device, g_timestamp_pool, 2 * swapchain_index, 2, sizeof(t), t, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS
 		&& g_gpu_ms_count < COUNT_OF(g_gpu_ms))
+	{
+		g_gpu_frame_of_ms[g_gpu_ms_count] = g_timestamp_frame[swapchain_index];
 		g_gpu_ms[g_gpu_ms_count++] = (double) (t[1] - t[0]) * g_timestamp_period_ns * 1.0e-6;
+	}
 	g_timestamp_valid[swapchain_index] = VK_FALSE;
 }
 
@@ -1534,11 +1561,75 @@ static int compare_doubles(const void* a, const void* b) {
 //! Prints the median GPU frame time over all recorded frames, ignoring the first few
 static void print_gpu_timing(void) {
 	if (!gpu_timing_enabled() || g_gpu_ms_count < 8) return;
+	// Optional per-frame log (frame index, GPU ms) before sorting
+	if (getenv("GPU_TIMING_LOG")) {
+		FILE* log = fopen(getenv("GPU_TIMING_LOG"), "w");
+		if (log) {
+			fprintf(log, "frame,gpu_ms\n");
+			for (uint32_t i = 0; i != g_gpu_ms_count; ++i) fprintf(log, "%u,%.5f\n", g_gpu_frame_of_ms[i], g_gpu_ms[i]);
+			fclose(log);
+		}
+	}
 	uint32_t skip = 5;
 	double* first = g_gpu_ms + skip;
 	uint32_t n = g_gpu_ms_count - skip;
 	qsort(first, n, sizeof(double), compare_doubles);
 	printf("GPU_MS %.4f\n", first[n / 2]);
+}
+
+
+//! Compute pass that converts the linear HDR DLSS output to display values (clamp + sRGB encoding)
+static pipeline_with_bindings_t g_hdr_resolve = {0};
+static shader_t g_hdr_resolve_shader = {0};
+static VkBool32 g_hdr_resolve_ready = VK_FALSE;
+
+static void destroy_hdr_resolve(const device_t* device) {
+	if (!g_hdr_resolve_ready) return;
+	destroy_pipeline_with_bindings(&g_hdr_resolve, device);
+	destroy_shader(&g_hdr_resolve_shader, device);
+	g_hdr_resolve_ready = VK_FALSE;
+}
+
+static int create_hdr_resolve(const device_t* device, const render_targets_t* rt) {
+	if (g_hdr_resolve_ready) return 0;
+	VkDescriptorSetLayoutBinding bindings[2] = {
+		{.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+		{.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+	};
+	descriptor_set_request_t request = {
+		.stage_flags = VK_SHADER_STAGE_COMPUTE_BIT, .min_descriptor_count = 1,
+		.binding_count = 2, .bindings = bindings,
+	};
+	if (create_descriptor_sets(&g_hdr_resolve, device, &request, rt->duplicate_count)) return 1;
+	shader_request_t shader_request = {
+		.shader_file_path = "src/shaders/hdr_to_display.comp.glsl",
+		.include_path = "src/shaders", .entry_point = "main", .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+	};
+	if (compile_glsl_shader_with_second_chance(&g_hdr_resolve_shader, device, &shader_request)) return 1;
+	VkComputePipelineCreateInfo pipeline_info = {
+		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.stage = {
+			.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+			.stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = g_hdr_resolve_shader.module, .pName = "main",
+		},
+		.layout = g_hdr_resolve.pipeline_layout,
+	};
+	if (vkCreateComputePipelines(device->device, NULL, 1, &pipeline_info, NULL, &g_hdr_resolve.pipeline)) return 1;
+	for (uint32_t i = 0; i != rt->duplicate_count; ++i) {
+		VkDescriptorImageInfo infos[2] = {
+			{.imageView = rt->targets[i].hdr_output.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+			{.imageView = rt->targets[i].upscaled_color.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+		};
+		VkWriteDescriptorSet writes[2] = {
+			{.dstBinding = 0, .pImageInfo = &infos[0]},
+			{.dstBinding = 1, .pImageInfo = &infos[1]},
+		};
+		complete_descriptor_set_write(2, writes, &request);
+		for (uint32_t j = 0; j != 2; ++j) writes[j].dstSet = g_hdr_resolve.descriptor_sets[i];
+		vkUpdateDescriptorSets(device->device, 2, writes, 0, NULL);
+	}
+	g_hdr_resolve_ready = VK_TRUE;
+	return 0;
 }
 
 //! Records the DLSS upscaling pass and copies its result to the swapchain image
@@ -1548,6 +1639,7 @@ int record_dlss_commands(VkCommandBuffer cmd, application_t* app, uint32_t swapc
 	image_t* mv = &rt->targets[swapchain_index].motion_vectors;
 	image_t* color = &rt->targets[swapchain_index].low_res_color;
 	image_t* output = &rt->targets[swapchain_index].upscaled_color;
+	image_t* hdr = &rt->targets[swapchain_index].hdr_output;
 	VkImage swapchain_image = app->swapchain.images[swapchain_index];
 	VkImageSubresourceRange color_range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 	VkImageSubresourceRange depth_range = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
@@ -1569,7 +1661,7 @@ int record_dlss_commands(VkCommandBuffer cmd, application_t* app, uint32_t swapc
 			.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
 			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			.image = output->image, .subresourceRange = color_range
+			.image = g_hdr ? hdr->image : output->image, .subresourceRange = color_range
 		},
 	};
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
@@ -1635,19 +1727,44 @@ int record_dlss_commands(VkCommandBuffer cmd, application_t* app, uint32_t swapc
 		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &present);
 		return 0;
 	}
-	if (dlss_ensure_feature(cmd, g_render_extent.width, g_render_extent.height, app->swapchain.extent.width, app->swapchain.extent.height, g_render_scale))
+	if (dlss_ensure_feature(cmd, g_render_extent.width, g_render_extent.height, app->swapchain.extent.width, app->swapchain.extent.height, g_render_scale, g_hdr))
 		return 1;
 	dlss_eval_t eval = {
 		.color = {color->image, color->view, color->image_info.format, VK_IMAGE_ASPECT_COLOR_BIT, g_render_extent.width, g_render_extent.height},
 		.depth = {depth->image, depth->view, depth->image_info.format, VK_IMAGE_ASPECT_DEPTH_BIT, g_render_extent.width, g_render_extent.height},
 		.motion_vectors = {mv->image, mv->view, mv->image_info.format, VK_IMAGE_ASPECT_COLOR_BIT, g_render_extent.width, g_render_extent.height},
-		.output = {output->image, output->view, output->image_info.format, VK_IMAGE_ASPECT_COLOR_BIT, app->swapchain.extent.width, app->swapchain.extent.height},
+		.output = g_hdr ? (dlss_image_t){hdr->image, hdr->view, hdr->image_info.format, VK_IMAGE_ASPECT_COLOR_BIT, app->swapchain.extent.width, app->swapchain.extent.height}
+		               : (dlss_image_t){output->image, output->view, output->image_info.format, VK_IMAGE_ASPECT_COLOR_BIT, app->swapchain.extent.width, app->swapchain.extent.height},
 		.jitter_x = g_dlss_jitter[0], .jitter_y = g_dlss_jitter[1],
 		.mv_scale_x = (float) g_dlss_mv_sign, .mv_scale_y = (float) g_dlss_mv_sign,
 		.reset = g_dlss_frame == 0,
 		.depth_inverted = g_dlss_depth_inverted,
 	};
 	if (dlss_evaluate(cmd, &eval)) return 1;
+	if (g_hdr) {
+		// Convert the HDR result to display values in the upscaled color image
+		if (create_hdr_resolve(&app->device, rt)) return 1;
+		VkImageMemoryBarrier hdr_barriers[2] = {
+			{
+				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+				.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+				.oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.image = hdr->image, .subresourceRange = color_range
+			},
+			{
+				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+				.srcAccessMask = 0, .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+				.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.image = output->image, .subresourceRange = color_range
+			},
+		};
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, hdr_barriers);
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_hdr_resolve.pipeline);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_hdr_resolve.pipeline_layout, 0, 1, &g_hdr_resolve.descriptor_sets[swapchain_index], 0, NULL);
+		vkCmdDispatch(cmd, (app->swapchain.extent.width + 15) / 16, (app->swapchain.extent.height + 15) / 16, 1);
+	}
 	// Copy the upscaled image into the swapchain image
 	VkImageMemoryBarrier copy_barriers[2] = {
 		{
@@ -1709,6 +1826,7 @@ int record_render_frame_commands(VkCommandBuffer cmd, application_t* app, uint32
 		}
 		vkCmdResetQueryPool(cmd, g_timestamp_pool, 2 * swapchain_index, 2);
 		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_timestamp_pool, 2 * swapchain_index);
+		g_timestamp_frame[swapchain_index] = g_record_counter++;
 	}
 	// Begin the render pass that renders the whole frame
 	VkClearValue clear_values[] = {
@@ -2217,6 +2335,7 @@ int startup_application(application_t* app, int experiment_index, bool_override_
 	const char application_internal_name[] = "vulkan_renderer";
 	// DLSS baseline requested?
 	g_dlss = upscaler_requested() ? VK_TRUE : VK_FALSE;
+	g_hdr = (dlss_requested() && !(getenv("UPSCALER_LDR") && atoi(getenv("UPSCALER_LDR")))) ? VK_TRUE : VK_FALSE;
 	if (g_dlss) {
 		const char* e;
 		if ((e = getenv("DLSS_SCALE"))) g_render_scale = (float) atof(e);

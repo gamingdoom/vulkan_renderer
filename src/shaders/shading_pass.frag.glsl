@@ -865,6 +865,10 @@ void main() {
 		final_color = vec3(1.0f, 0.0f, 0.8f) / g_exposure_factor;
 	// Output the result of shading
 	g_out_color = vec4(final_color * g_exposure_factor, 1.0f);
+#if OUTPUT_HDR
+	// Linear, unclamped radiance for temporal upscaling (DLSS); encoding happens after upscaling
+	return;
+#endif
 	// Here is how we support HDR screenshots: Always rendering to an
 	// intermediate HDR render target would be wasting resources, since we do
 	// not take screenshots each frame. Instead, a HDR screenshot consists of

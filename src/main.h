@@ -265,9 +265,11 @@ typedef struct render_targets_s {
 			image_t low_res_color;
 			//! The output of DLSS at full resolution (DLSS only)
 			image_t upscaled_color;
+			//! Linear HDR output of DLSS before conversion to display values (DLSS only)
+			image_t hdr_output;
 		};
 		//! Array of all render targets available from this object
-		image_t targets[5];
+		image_t targets[6];
 	}* targets;
 } render_targets_t;
 
