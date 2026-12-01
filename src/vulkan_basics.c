@@ -165,7 +165,7 @@ int create_vulkan_device(device_t* device, const char* application_internal_name
 	device->device_extension_count = COUNT_OF(base_device_extension_names);
 	if (device->ray_tracing_supported)
 		device->device_extension_count += COUNT_OF(ray_tracing_device_extension_names);
-	uint32_t device_extension_capacity = device->device_extension_count + ngx_device_count;
+	uint32_t device_extension_capacity = device->device_extension_count + ngx_device_count + 1;
 	device->device_extension_names = malloc(sizeof(char*) * device_extension_capacity);
 	for (uint32_t i = 0; i != COUNT_OF(base_device_extension_names); ++i)
 		device->device_extension_names[i] = base_device_extension_names[i];
@@ -183,6 +183,10 @@ int create_vulkan_device(device_t* device, const char* application_internal_name
 			device->device_extension_names[device->device_extension_count++] = ngx_device_names[i];
 		}
 	}
+	// Variable rate shading with a shading rate attachment
+	if (vrs_requested()) {
+		device->device_extension_names[device->device_extension_count++] = VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;
+	}
 	// Create a device
 	float queue_priorities[1] = { 0.0f };
 	VkDeviceQueueCreateInfo queue_info = {
@@ -194,6 +198,7 @@ int create_vulkan_device(device_t* device, const char* application_internal_name
 	VkPhysicalDeviceFeatures enabled_features = {
 		.shaderSampledImageArrayDynamicIndexing = VK_TRUE,
 		.samplerAnisotropy = VK_TRUE,
+		.shaderStorageImageExtendedFormats = vrs_requested() ? VK_TRUE : VK_FALSE,
 	};
 	VkPhysicalDeviceAccelerationStructureFeaturesKHR acceleration_structure_features = {
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
@@ -212,6 +217,14 @@ int create_vulkan_device(device_t* device, const char* application_internal_name
 		.shaderSampledImageArrayNonUniformIndexing = VK_TRUE,
 		.bufferDeviceAddress = device->ray_tracing_supported,
 	};
+	VkPhysicalDeviceFragmentShadingRateFeaturesKHR shading_rate_features = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR,
+		.pNext = enabled_new_features.pNext,
+		.attachmentFragmentShadingRate = VK_TRUE,
+	};
+	if (vrs_requested()) {
+		enabled_new_features.pNext = &shading_rate_features;
+	}
 	VkDeviceCreateInfo device_info = {
 		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
 		.pNext = &enabled_new_features,

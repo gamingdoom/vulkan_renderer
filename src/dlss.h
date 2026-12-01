@@ -18,6 +18,13 @@ static inline int upscaler_requested(void) {
 	return upscaler && (strcmp(upscaler, "dlss") == 0 || strcmp(upscaler, "bilinear") == 0);
 }
 
+//! True if content-adaptive variable rate shading was requested through VRS=1 (a shading rate image is derived from the
+//! luminance contrast of the previous frame, as in NVIDIA adaptive shading)
+static inline int vrs_requested(void) {
+	const char* vrs = getenv("VRS");
+	return vrs && atoi(vrs) != 0;
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif

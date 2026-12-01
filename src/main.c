@@ -56,6 +56,11 @@ static VkExtent2D g_render_extent = {0, 0};
 static float g_render_scale = 0.5f;
 //! Feed DLSS linear HDR color (exposure applied, no encoding) instead of encoded LDR. UPSCALER_LDR=1 disables.
 static VkBool32 g_hdr = VK_FALSE;
+//! Content-adaptive variable rate shading (VRS=1): the shading subpass reads a shading rate attachment that a compute pass
+//! derives from the luminance contrast of the previous frame
+static VkBool32 g_vrs = VK_FALSE;
+static VkExtent2D g_vrs_texel = {16, 16};
+static VkBool32 g_vrs_rate_initialized = VK_FALSE;
 static float g_previous_unjittered_world_to_projection[4][4];
 static VkBool32 g_have_previous_matrix = VK_FALSE;
 static uint32_t g_dlss_frame = 0;
@@ -292,8 +297,10 @@ void specify_default_render_settings(render_settings_t* settings) {
 
 //! Frees objects and zeros
 static void destroy_hdr_resolve(const device_t* device);
+static void destroy_vrs_analysis(const device_t* device);
 void destroy_render_targets(render_targets_t* render_targets, const device_t* device) {
 	destroy_hdr_resolve(device);
+	destroy_vrs_analysis(device);
 	if (dlss_requested()) {
 		dlss_release_feature();
 	}
@@ -330,6 +337,23 @@ int create_render_targets(render_targets_t* targets, const device_t* device, con
 		}
 	}
 	VkExtent3D render_extent_3d = {g_render_extent.width, g_render_extent.height, 1};
+	VkExtent3D vrs_rate_extent_3d = {1, 1, 1};
+	VkExtent3D vrs_color_extent_3d = {1, 1, 1};
+	if (g_vrs) {
+		VkPhysicalDeviceFragmentShadingRatePropertiesKHR shading_rate_properties = {
+			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR,
+		};
+		VkPhysicalDeviceProperties2 device_properties = {
+			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+			.pNext = &shading_rate_properties,
+		};
+		vkGetPhysicalDeviceProperties2(device->physical_device, &device_properties);
+		g_vrs_texel = shading_rate_properties.minFragmentShadingRateAttachmentTexelSize;
+		vrs_rate_extent_3d = (VkExtent3D){(g_render_extent.width + g_vrs_texel.width - 1) / g_vrs_texel.width,
+			(g_render_extent.height + g_vrs_texel.height - 1) / g_vrs_texel.height, 1};
+		vrs_color_extent_3d = (VkExtent3D){swapchain->extent.width, swapchain->extent.height, 1};
+		g_vrs_rate_initialized = VK_FALSE;
+	}
 	VkExtent3D upscaled_extent_3d = g_dlss ? (VkExtent3D){swapchain->extent.width, swapchain->extent.height, 1} : (VkExtent3D){1, 1, 1};
 	VkExtent3D dlss_render_extent_3d = g_dlss ? render_extent_3d : (VkExtent3D){1, 1, 1};
 	VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -423,6 +447,37 @@ int create_render_targets(render_targets_t* targets, const device_t* device, con
 				.extent = upscaled_extent_3d,
 				.mipLevels = 1, .arrayLayers = 1, .samples = 1,
 				.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+			},
+			.view_info = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+				.viewType = VK_IMAGE_VIEW_TYPE_2D,
+				.subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT}
+			}
+		},
+		{// shading rate image (VRS only; 1x1 otherwise)
+			.image_info = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+				.imageType = VK_IMAGE_TYPE_2D,
+				.format = VK_FORMAT_R8_UINT,
+				.extent = vrs_rate_extent_3d,
+				.mipLevels = 1, .arrayLayers = 1, .samples = 1,
+				.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+					| (g_vrs ? VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR : 0)
+			},
+			.view_info = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+				.viewType = VK_IMAGE_VIEW_TYPE_2D,
+				.subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT}
+			}
+		},
+		{// previous frame for the shading rate analysis (VRS only; 1x1 otherwise)
+			.image_info = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+				.imageType = VK_IMAGE_TYPE_2D,
+				.format = unorm_counterpart(swapchain->format),
+				.extent = vrs_color_extent_3d,
+				.mipLevels = 1, .arrayLayers = 1, .samples = 1,
+				.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
 			},
 			.view_info = {
 				.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -1034,8 +1089,15 @@ int create_shading_pass(shading_pass_t* pass, application_t* app)
 			.pName = "main"
 		}
 	};
+	// With a shading rate attachment the rate comes from the attachment only
+	VkPipelineFragmentShadingRateStateCreateInfoKHR shading_rate_state = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR,
+		.fragmentSize = {1, 1},
+		.combinerOps = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR},
+	};
 	VkGraphicsPipelineCreateInfo pipeline_info = {
 		.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+		.pNext = g_vrs ? &shading_rate_state : NULL,
 		.layout = pipeline->pipeline_layout,
 		.pVertexInputState = &vertex_input_info,
 		.pInputAssemblyState = &input_assembly_info,
@@ -1371,8 +1433,144 @@ void destroy_render_pass(render_pass_t* pass, const device_t* device) {
 
 
 //! Creates the render pass that renders a complete frame
+
+//! Variant of create_render_pass() for content-adaptive variable rate shading. The shading subpass additionally reads a
+//! shading rate attachment, which needs the extensible render pass creation (version 2)
+static int create_render_pass_vrs(render_pass_t* pass, const device_t* device, const swapchain_t* swapchain, const render_targets_t* render_targets) {
+	VkAttachmentDescription2 attachments[] = {
+		{ // 0 - Depth buffer
+			.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+			.format = render_targets->targets[0].depth_buffer.image_info.format,
+			.samples = VK_SAMPLE_COUNT_1_BIT,
+			.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+			.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+		},
+		{ // 1 - Visibility buffer
+			.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+			.format = render_targets->targets[0].visibility_buffer.image_info.format,
+			.samples = VK_SAMPLE_COUNT_1_BIT,
+			.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+			.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_GENERAL
+		},
+		{ // 2 - Swapchain image
+			.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+			.format = swapchain->format,
+			.samples = VK_SAMPLE_COUNT_1_BIT,
+			.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+			.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+		},
+		{ // 3 - Shading rate image
+			.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+			.format = VK_FORMAT_R8_UINT,
+			.samples = VK_SAMPLE_COUNT_1_BIT,
+			.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+			.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+			.initialLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+			.finalLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR
+		},
+	};
+	VkAttachmentReference2 depth_reference = {.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, .attachment = 0,
+		.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT};
+	VkAttachmentReference2 visibility_output_reference = {.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, .attachment = 1,
+		.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
+	VkAttachmentReference2 visibility_input_reference = {.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, .attachment = 1,
+		.layout = VK_IMAGE_LAYOUT_GENERAL, .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
+	VkAttachmentReference2 swapchain_output_reference = {.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, .attachment = 2,
+		.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
+	VkAttachmentReference2 shading_rate_reference = {.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, .attachment = 3,
+		.layout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR, .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
+	VkFragmentShadingRateAttachmentInfoKHR shading_rate_info = {
+		.sType = VK_STRUCTURE_TYPE_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR,
+		.pFragmentShadingRateAttachment = &shading_rate_reference,
+		.shadingRateAttachmentTexelSize = g_vrs_texel,
+	};
+	VkSubpassDescription2 subpasses[] = {
+		{ // 0 - visibility pass
+			.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,
+			.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+			.pDepthStencilAttachment = &depth_reference,
+			.colorAttachmentCount = 1, .pColorAttachments = &visibility_output_reference,
+		},
+		{ // 1 - shading pass
+			.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,
+			.pNext = &shading_rate_info,
+			.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+			.inputAttachmentCount = 1, .pInputAttachments = &visibility_input_reference,
+			.colorAttachmentCount = 1, .pColorAttachments = &swapchain_output_reference,
+		},
+		{ // 2 - interface pass
+			.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,
+			.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+			.colorAttachmentCount = 1, .pColorAttachments = &swapchain_output_reference,
+		},
+	};
+	VkSubpassDependency2 dependencies[] = {
+		{
+			.sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
+			.srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 1,
+			.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			.srcAccessMask = 0, .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
+			.srcSubpass = 0, .dstSubpass = 1,
+			.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+			.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
+			.srcSubpass = 1, .dstSubpass = 2,
+			.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+		},
+	};
+	VkRenderPassCreateInfo2 renderpass_info = {
+		.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+		.attachmentCount = COUNT_OF(attachments), .pAttachments = attachments,
+		.subpassCount = COUNT_OF(subpasses), .pSubpasses = subpasses,
+		.dependencyCount = COUNT_OF(dependencies), .pDependencies = dependencies
+	};
+	if (vkCreateRenderPass2(device->device, &renderpass_info, NULL, &pass->render_pass)) {
+		printf("Failed to create a render pass with a shading rate attachment.\n");
+		destroy_render_pass(pass, device);
+		return 1;
+	}
+	VkImageView framebuffer_attachments[4];
+	VkFramebufferCreateInfo framebuffer_info = {
+		.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+		.renderPass = pass->render_pass,
+		.attachmentCount = COUNT_OF(framebuffer_attachments), .pAttachments = framebuffer_attachments,
+		.width = g_render_extent.width, .height = g_render_extent.height, .layers = 1
+	};
+	pass->framebuffer_count = swapchain->image_count;
+	pass->framebuffers = malloc(sizeof(VkFramebuffer) * pass->framebuffer_count);
+	memset(pass->framebuffers, 0, sizeof(VkFramebuffer) * pass->framebuffer_count);
+	for (uint32_t i = 0; i != pass->framebuffer_count; ++i) {
+		framebuffer_attachments[0] = render_targets->targets[i].depth_buffer.view;
+		framebuffer_attachments[1] = render_targets->targets[i].visibility_buffer.view;
+		framebuffer_attachments[2] = swapchain->image_views[i];
+		// One shading rate image serves all frames
+		framebuffer_attachments[3] = render_targets->targets[0].vrs_rate.view;
+		if (vkCreateFramebuffer(device->device, &framebuffer_info, NULL, &pass->framebuffers[i])) {
+			printf("Failed to create a framebuffer for the main render pass.\n");
+			destroy_render_pass(pass, device);
+			return 1;
+		}
+	}
+	return 0;
+}
+
 int create_render_pass(render_pass_t* pass, const device_t* device, const swapchain_t* swapchain, const render_targets_t* render_targets) {
 	memset(pass, 0, sizeof(*pass));
+	if (g_vrs) {
+		return create_render_pass_vrs(pass, device, swapchain, render_targets);
+	}
 	// Create the render pass
 	VkAttachmentDescription attachments[] = {
 		{ // 0 - Depth buffer
@@ -1679,6 +1877,228 @@ static int create_hdr_resolve(const device_t* device, const render_targets_t* re
 	return 0;
 }
 
+
+//! Content-adaptive variable rate shading: a compute pass analyzes the previous frame and writes the shading rate image
+//! that the shading subpass of the next frame reads
+static pipeline_with_bindings_t g_vrs_analysis = {0};
+static shader_t g_vrs_analysis_shader = {0};
+static buffers_t g_vrs_statistics_allocation = {0};
+typedef struct vrs_statistics_s {
+	uint32_t invocation_units;
+	uint32_t tile_count;
+	float fine_threshold;
+	float medium_threshold;
+} vrs_statistics_t;
+static volatile vrs_statistics_t* g_vrs_statistics = NULL;
+static VkBool32 g_vrs_analysis_ready = VK_FALSE;
+
+static void destroy_vrs_analysis(const device_t* device) {
+	if (!g_vrs_analysis_ready) {
+		return;
+	}
+	vkUnmapMemory(device->device, g_vrs_statistics_allocation.memory);
+	destroy_buffers(&g_vrs_statistics_allocation, device);
+	destroy_pipeline_with_bindings(&g_vrs_analysis, device);
+	destroy_shader(&g_vrs_analysis_shader, device);
+	g_vrs_statistics = NULL;
+	g_vrs_analysis_ready = VK_FALSE;
+}
+
+static int create_vrs_analysis(const device_t* device, const render_targets_t* render_targets) {
+	if (g_vrs_analysis_ready) {
+		return 0;
+	}
+	// Statistics (and the thresholds) in host visible memory
+	VkBufferCreateInfo buffer_info = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = sizeof(vrs_statistics_t), .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+	};
+	if (create_buffers(&g_vrs_statistics_allocation, device, &buffer_info, 1, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+		return 1;
+	}
+	void* mapped = NULL;
+	if (vkMapMemory(device->device, g_vrs_statistics_allocation.memory, 0, VK_WHOLE_SIZE, 0, &mapped)) {
+		return 1;
+	}
+	g_vrs_statistics = (volatile vrs_statistics_t*) ((uint8_t*) mapped + g_vrs_statistics_allocation.buffers[0].offset);
+	g_vrs_statistics->invocation_units = 0;
+	g_vrs_statistics->tile_count = 0;
+	g_vrs_statistics->fine_threshold = getenv("VRS_FINE") ? (float) atof(getenv("VRS_FINE")) : 0.05f;
+	g_vrs_statistics->medium_threshold = getenv("VRS_MEDIUM") ? (float) atof(getenv("VRS_MEDIUM")) : 0.015f;
+	VkDescriptorSetLayoutBinding bindings[3] = {
+		{.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE},
+		{.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+		{.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+	};
+	descriptor_set_request_t request = {
+		.stage_flags = VK_SHADER_STAGE_COMPUTE_BIT, .min_descriptor_count = 1,
+		.binding_count = 3, .bindings = bindings,
+	};
+	if (create_descriptor_sets(&g_vrs_analysis, device, &request, 1)) {
+		return 1;
+	}
+	shader_request_t shader_request = {
+		.shader_file_path = "src/shaders/vrs_analyze.comp.glsl",
+		.include_path = "src/shaders", .entry_point = "main", .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+	};
+	if (compile_glsl_shader_with_second_chance(&g_vrs_analysis_shader, device, &shader_request)) {
+		return 1;
+	}
+	VkComputePipelineCreateInfo pipeline_info = {
+		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.stage = {
+			.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+			.stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = g_vrs_analysis_shader.module, .pName = "main",
+		},
+		.layout = g_vrs_analysis.pipeline_layout,
+	};
+	if (vkCreateComputePipelines(device->device, NULL, 1, &pipeline_info, NULL, &g_vrs_analysis.pipeline)) {
+		return 1;
+	}
+	VkDescriptorImageInfo image_infos[2] = {
+		{.imageView = render_targets->targets[0].vrs_color.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+		{.imageView = render_targets->targets[0].vrs_rate.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+	};
+	VkDescriptorBufferInfo buffer_descriptor = {
+		.buffer = g_vrs_statistics_allocation.buffers[0].buffer, .offset = 0, .range = sizeof(vrs_statistics_t),
+	};
+	VkWriteDescriptorSet writes[3] = {
+		{.dstBinding = 0, .pImageInfo = &image_infos[0]},
+		{.dstBinding = 1, .pImageInfo = &image_infos[1]},
+		{.dstBinding = 2, .pBufferInfo = &buffer_descriptor},
+	};
+	complete_descriptor_set_write(3, writes, &request);
+	for (uint32_t i = 0; i != 3; ++i) {
+		writes[i].dstSet = g_vrs_analysis.descriptor_sets[0];
+	}
+	vkUpdateDescriptorSets(device->device, 3, writes, 0, NULL);
+	g_vrs_analysis_ready = VK_TRUE;
+	return 0;
+}
+
+//! Before the render pass: the shading rate image becomes readable for the shading subpass (and is cleared to full rate in
+//! the very first frame)
+static void record_vrs_begin(VkCommandBuffer cmd, const application_t* app) {
+	VkImage rate_image = app->render_targets.targets[0].vrs_rate.image;
+	VkImageSubresourceRange color_range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+	if (!g_vrs_rate_initialized) {
+		VkImageMemoryBarrier to_clear = {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = rate_image, .subresourceRange = color_range
+		};
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_clear);
+		VkClearColorValue full_rate = {.uint32 = {0, 0, 0, 0}};
+		vkCmdClearColorImage(cmd, rate_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &full_rate, 1, &color_range);
+		VkImageMemoryBarrier to_general = to_clear;
+		to_general.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		to_general.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		to_general.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		to_general.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &to_general);
+		g_vrs_rate_initialized = VK_TRUE;
+	}
+	VkImageMemoryBarrier to_attachment = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR,
+		.oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.image = rate_image, .subresourceRange = color_range
+	};
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR, 0, 0, NULL, 0, NULL, 1, &to_attachment);
+}
+
+//! After the render pass: copies the finished frame and derives the shading rates for the next frame from it
+static int record_vrs_end(VkCommandBuffer cmd, application_t* app, uint32_t swapchain_index) {
+	if (create_vrs_analysis(&app->device, &app->render_targets)) {
+		printf("Failed to set up the shading rate analysis.\n");
+		return 1;
+	}
+	image_t* rate = &app->render_targets.targets[0].vrs_rate;
+	image_t* previous = &app->render_targets.targets[0].vrs_color;
+	VkImage swapchain_image = app->swapchain.images[swapchain_index];
+	VkImageSubresourceRange color_range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+	VkImageMemoryBarrier copy_barriers[2] = {
+		{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = swapchain_image, .subresourceRange = color_range
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = previous->image, .subresourceRange = color_range
+		},
+	};
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, copy_barriers);
+	VkImageCopy copy_region = {
+		.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+		.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+		.extent = {app->swapchain.extent.width, app->swapchain.extent.height, 1},
+	};
+	vkCmdCopyImage(cmd, swapchain_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, previous->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy_region);
+	VkImageMemoryBarrier after_copy[3] = {
+		{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .dstAccessMask = 0,
+			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = swapchain_image, .subresourceRange = color_range
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = previous->image, .subresourceRange = color_range
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = VK_ACCESS_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR, .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = rate->image, .subresourceRange = color_range
+		},
+	};
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 3, after_copy);
+	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vrs_analysis.pipeline);
+	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vrs_analysis.pipeline_layout, 0, 1, &g_vrs_analysis.descriptor_sets[0], 0, NULL);
+	vkCmdDispatch(cmd, rate->image_info.extent.width, rate->image_info.extent.height, 1);
+	return 0;
+}
+
+//! Appends the fraction of shader invocations relative to full rate shading in the last rendered frame to the file
+//! VRS_LOG (frame index, fraction); called after waiting for the GPU
+static void log_vrs_statistics(uint32_t frame) {
+	static uint32_t previous_units = 0;
+	static uint32_t previous_tiles = 0;
+	const char* path = getenv("VRS_LOG");
+	if (!path || !g_vrs_statistics) {
+		return;
+	}
+	uint32_t units = g_vrs_statistics->invocation_units;
+	uint32_t tiles = g_vrs_statistics->tile_count;
+	if (tiles > previous_tiles) {
+		FILE* file = fopen(path, frame == 0 ? "w" : "a");
+		if (file) {
+			if (frame == 0) {
+				fprintf(file, "frame,shaded_share\n");
+			}
+			fprintf(file, "%u,%.5f\n", frame, (double) (units - previous_units) / (256.0 * (double) (tiles - previous_tiles)));
+			fclose(file);
+		}
+	}
+	previous_units = units;
+	previous_tiles = tiles;
+}
+
 //! Records the DLSS upscaling pass and copies its result to the swapchain image
 int record_dlss_commands(VkCommandBuffer cmd, application_t* app, uint32_t swapchain_index) {
 	const render_targets_t* render_targets = &app->render_targets;
@@ -1894,6 +2314,9 @@ int record_render_frame_commands(VkCommandBuffer cmd, application_t* app, uint32
 		.renderArea.extent = g_render_extent,
 		.clearValueCount = g_dlss ? COUNT_OF(clear_values) : COUNT_OF(clear_values) - 1, .pClearValues = clear_values
 	};
+	if (g_vrs) {
+		record_vrs_begin(cmd, app);
+	}
 	vkCmdBeginRenderPass(cmd, &render_pass_begin, VK_SUBPASS_CONTENTS_INLINE);
 	// Render the scene to the visibility buffer
 	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, app->geometry_pass.pipeline.pipeline);
@@ -1919,6 +2342,9 @@ int record_render_frame_commands(VkCommandBuffer cmd, application_t* app, uint32
 	}
 	// The frame is rendered completely
 	vkCmdEndRenderPass(cmd);
+	if (g_vrs && record_vrs_end(cmd, app, swapchain_index)) {
+		return 1;
+	}
 	if (g_dlss && record_dlss_commands(cmd, app, swapchain_index)) {
 		printf("Failed to record DLSS commands.\n");
 		return 1;
@@ -2523,6 +2949,7 @@ int startup_application(application_t* app, int experiment_index, bool_override_
 	const char application_internal_name[] = "vulkan_renderer";
 	// DLSS baseline requested?
 	g_dlss = upscaler_requested() ? VK_TRUE : VK_FALSE;
+	g_vrs = (vrs_requested() && !g_dlss) ? VK_TRUE : VK_FALSE;
 	if (getenv("JITTER_OFFSET")) {
 		g_jitter_offset = (uint32_t) atoi(getenv("JITTER_OFFSET"));
 	}
@@ -3118,6 +3545,10 @@ int main(int argc, char** argv) {
 				}
 			}
 			if (render_frame(&app)) break;
+			if (run.active && g_vrs && getenv("VRS_LOG")) {
+				vkDeviceWaitIdle(app.device.device);
+				log_vrs_statistics(run.frame);
+			}
 			if (run.active && ++run.sub >= run.subframes) {
 				run.sub = 0;
 				++run.frame;

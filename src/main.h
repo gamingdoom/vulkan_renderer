@@ -267,9 +267,13 @@ typedef struct render_targets_s {
 			image_t upscaled_color;
 			//! Linear HDR output of DLSS before conversion to display values (DLSS only)
 			image_t hdr_output;
+			//! Shading rate image of content-adaptive variable rate shading (VRS only)
+			image_t vrs_rate;
+			//! Copy of the previous frame that the shading rate analysis reads (VRS only)
+			image_t vrs_color;
 		};
 		//! Array of all render targets available from this object
-		image_t targets[6];
+		image_t targets[8];
 	}* targets;
 } render_targets_t;
 
