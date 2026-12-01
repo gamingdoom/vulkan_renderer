@@ -57,6 +57,9 @@ static VkBool32 g_hdr = VK_FALSE;
 static float g_previous_unjittered_world_to_projection[4][4];
 static VkBool32 g_have_previous_matrix = VK_FALSE;
 static uint32_t g_dlss_frame = 0;
+//! Added to the frame index when choosing the jitter phase (JITTER_OFFSET), so that reference renders with different
+//! offsets sample different sub-pixel positions
+static uint32_t g_jitter_offset = 0;
 static float g_dlss_jitter[2] = {0.0f, 0.0f};
 static int g_dlss_mv_sign = 1, g_dlss_jitter_sign_x = -1, g_dlss_jitter_sign_y = 1, g_dlss_depth_inverted = 0;
 
@@ -910,6 +913,7 @@ int create_shading_pass(shading_pass_t* pass, application_t* app)
 		format_uint("ERROR_INDEX=%u", error_index),
 		format_uint("OUTPUT_LINEAR_RGB=%u", output_linear_rgb),
 		format_uint("OUTPUT_HDR=%u", g_hdr ? 1u : 0u),
+		format_float("TEXTURE_DERIV_SCALE=%f", (dlss_requested() && !getenv("DLSS_NO_LOD_BIAS")) ? g_render_scale : 1.0f),
 	};
 	// Compile a fragment shader
 	shader_request_t fragment_shader_request = {
@@ -2335,6 +2339,7 @@ int startup_application(application_t* app, int experiment_index, bool_override_
 	const char application_internal_name[] = "vulkan_renderer";
 	// DLSS baseline requested?
 	g_dlss = upscaler_requested() ? VK_TRUE : VK_FALSE;
+	if (getenv("JITTER_OFFSET")) g_jitter_offset = (uint32_t) atoi(getenv("JITTER_OFFSET"));
 	g_hdr = (dlss_requested() && !(getenv("UPSCALER_LDR") && atoi(getenv("UPSCALER_LDR")))) ? VK_TRUE : VK_FALSE;
 	if (g_dlss) {
 		const char* e;
@@ -2593,10 +2598,10 @@ void write_constants(void* data, application_t* app) {
 	memcpy(g_previous_unjittered_world_to_projection, constants.world_to_projection_space, sizeof(constants.world_to_projection_space));
 	g_have_previous_matrix = VK_TRUE;
 	float jitter_ndc[2] = {0.0f, 0.0f};
-	if (g_dlss && dlss_requested()) {
+	if (g_dlss && (dlss_requested() || getenv("FORCE_JITTER"))) {
 		// 8 * (upscale factor)^2 phases, centered on the pixel
 		uint32_t phases = (uint32_t) ceilf(8.0f / (g_render_scale * g_render_scale));
-		uint32_t phase = (g_dlss_frame % phases) + 1;
+		uint32_t phase = ((g_dlss_frame + g_jitter_offset) % phases) + 1;
 		g_dlss_jitter[0] = (halton(phase, 2) - 0.5f) * (float) g_dlss_jitter_sign_x;
 		g_dlss_jitter[1] = (halton(phase, 3) - 0.5f) * (float) g_dlss_jitter_sign_y;
 		jitter_ndc[0] = 2.0f * g_dlss_jitter[0] / (float) g_render_extent.width;

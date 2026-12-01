@@ -60,7 +60,10 @@ extern "C" int dlss_ensure_feature(VkCommandBuffer cmd, uint32_t rw, uint32_t rh
 	// requested (larger) input resolution, and only a 1:1 resolution uses DLAA.
 	if (scale > 0.99f) mode = NVSDK_NGX_PerfQuality_Value_DLAA;                   // 1.0
 	create.Feature.InPerfQualityValue = mode;
-	create.InFeatureCreateFlags = hdr ? (NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) : NVSDK_NGX_DLSS_Feature_Flags_None;
+	// Motion vectors are rendered at the render resolution: without MVLowRes DLSS expects display resolution vectors
+	int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+	if (hdr) flags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
+	create.InFeatureCreateFlags = flags;
 	NVSDK_NGX_Parameter* params = nullptr;
 	if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_AllocateParameters(&params))) return 1;
 	NVSDK_NGX_Result r = NGX_VULKAN_CREATE_DLSS_EXT(cmd, 1, 1, &g_feature, params, &create);
