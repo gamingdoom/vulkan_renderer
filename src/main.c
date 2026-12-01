@@ -62,6 +62,9 @@ static uint32_t g_dlss_frame = 0;
 static uint32_t g_jitter_offset = 0;
 //! JITTER_FIXED=k: use Halton phase k for every frame (one sub-pixel position per run; averaging runs gives an AA image)
 static int g_jitter_fixed = -1;
+//! JITTER_PLAIN=1: apply the Halton jitter in the normal (non-upscaler) render path, e.g. so that CCR runs on a jittered render
+//! with the normal render pass and linear colors. Combined with JITTER_FIXED / ACCUM_JITTER it provides anti-aliasing by averaging.
+static VkBool32 g_jitter_plain = VK_FALSE;
 static float g_dlss_jitter[2] = {0.0f, 0.0f};
 static int g_dlss_mv_sign = 1, g_dlss_jitter_sign_x = -1, g_dlss_jitter_sign_y = 1, g_dlss_depth_inverted = 0;
 
@@ -2453,6 +2456,7 @@ int startup_application(application_t* app, int experiment_index, bool_override_
 	g_dlss = upscaler_requested() ? VK_TRUE : VK_FALSE;
 	if (getenv("JITTER_OFFSET")) g_jitter_offset = (uint32_t) atoi(getenv("JITTER_OFFSET"));
 	if (getenv("JITTER_FIXED")) g_jitter_fixed = atoi(getenv("JITTER_FIXED"));
+	if (getenv("JITTER_PLAIN") && atoi(getenv("JITTER_PLAIN"))) g_jitter_plain = VK_TRUE;
 	g_hdr = (dlss_requested() && !(getenv("UPSCALER_LDR") && atoi(getenv("UPSCALER_LDR")))) ? VK_TRUE : VK_FALSE;
 	if (g_dlss) {
 		const char* e;
@@ -2711,9 +2715,10 @@ void write_constants(void* data, application_t* app) {
 	memcpy(g_previous_unjittered_world_to_projection, constants.world_to_projection_space, sizeof(constants.world_to_projection_space));
 	g_have_previous_matrix = VK_TRUE;
 	float jitter_ndc[2] = {0.0f, 0.0f};
-	if (g_dlss && (dlss_requested() || getenv("FORCE_JITTER"))) {
+	if ((g_dlss && (dlss_requested() || getenv("FORCE_JITTER"))) || g_jitter_plain) {
 		// 8 * (upscale factor)^2 phases, centered on the pixel
-		uint32_t phases = (uint32_t) ceilf(8.0f / (g_render_scale * g_render_scale));
+		float jitter_scale = g_dlss ? g_render_scale : 1.0f;
+		uint32_t phases = (uint32_t) ceilf(8.0f / (jitter_scale * jitter_scale));
 		uint32_t phase = (g_jitter_fixed >= 0) ? (uint32_t) g_jitter_fixed + 1 : ((g_dlss_frame + g_jitter_offset) % phases) + 1;
 		g_dlss_jitter[0] = (halton(phase, 2) - 0.5f) * (float) g_dlss_jitter_sign_x;
 		g_dlss_jitter[1] = (halton(phase, 3) - 0.5f) * (float) g_dlss_jitter_sign_y;
