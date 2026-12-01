@@ -403,7 +403,7 @@ int create_or_resize_swapchain(swapchain_t* swapchain, const device_t* device, V
 		return 2;
 	}
 	if (width != swapchain->extent.width || height != swapchain->extent.height)
-		printf("The swapchain resolution is %ux%u.\n", swapchain->extent.width, swapchain->extent.height);
+		printf("The swapchain resolution is %ux%u (VkFormat %d).\n", swapchain->extent.width, swapchain->extent.height, (int) swapchain->format);
 	// Find a supported composite alpha mode (one of these is guaranteed to be
 	// set)
 	VkCompositeAlphaFlagBitsKHR composite_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
