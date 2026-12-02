@@ -3476,6 +3476,10 @@ static void scripted_camera(first_person_camera_t* camera, const scripted_run_t*
 			distance += scripted_distance("stop_and_go", frame_in_segment);
 		}
 	}
+	// PATH_SCALE shortens the translation distance for small scenes (the stop-and-go path moves 4 m, which leaves the living room)
+	if (getenv("PATH_SCALE")) {
+		distance *= (float) atof(getenv("PATH_SCALE"));
+	}
 	// Translate along the camera's horizontal forward direction at frame 0
 	float base_rotation_z = run->base.rotation_z;
 	camera->position_world_space[0] += distance * -sinf(base_rotation_z);
