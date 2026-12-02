@@ -179,6 +179,21 @@ void quick_load(scene_specification_t* scene, application_updates_t* updates) {
 //! Fills the given object with a complete specification of the default scene
 void specify_default_scene(scene_specification_t* scene) {
 	uint32_t scene_index = scene_attic;
+	// SCENE=living_room (or another scene name, lowercase with underscores) selects a different scene for scripted runs; its
+	// quick save provides the camera and lights
+	const char* scene_name = getenv("SCENE");
+	if (scene_name && strcmp(scene_name, "attic") != 0) {
+		static const struct { const char* name; uint32_t index; } scene_names[] = {
+			{"cornell_box", scene_cornell_box}, {"mis_plane", scene_mis_plane}, {"roughness_planes", scene_roughness_planes},
+			{"shadowed_plane", scene_shadowed_plane}, {"arcade", scene_arcade}, {"living_room", scene_living_room},
+			{"bistro_inside", scene_bistro_inside}, {"bistro_outside", scene_bistro_outside},
+		};
+		for (uint32_t i = 0; i != COUNT_OF(scene_names); ++i) {
+			if (strcmp(scene_name, scene_names[i].name) == 0) {
+				scene_index = scene_names[i].index;
+			}
+		}
+	}
 	scene->file_path = copy_string(g_scene_paths[scene_index][1]);
 	scene->texture_path = copy_string(g_scene_paths[scene_index][2]);
 	scene->quick_save_path = copy_string(g_scene_paths[scene_index][3]);
