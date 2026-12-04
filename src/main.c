@@ -3412,7 +3412,7 @@ int render_frame(application_t* app) {
 
 //! State for deterministic, scripted benchmarking. Controlled by environment
 //! variables RENDER_FRAMES (exit after exactly N frames), CAMERA_PATH
-//! (slow_translate, fast_pan, stop_and_go or mixed) and DUMP_FRAMES_DIR
+//! (slow_translate, fast_pan, stop_and_go, back_strafe or mixed) and DUMP_FRAMES_DIR
 //! (write every frame losslessly to frame_%05d.png there). The camera pose is
 //! a pure function of the frame index.
 typedef struct scripted_run_s {
@@ -3444,12 +3444,18 @@ static void scripted_camera(first_person_camera_t* camera, const scripted_run_t*
 	*camera = run->base;
 	const char* name = run->path_name;
 	float distance = 0.0f;
+	float lateral = 0.0f;
 	float pan = 0.0f;
 	if (strcmp(name, "slow_translate") == 0 || strcmp(name, "stop_and_go") == 0) {
 		distance = scripted_distance(name, frame);
 	}
 	else if (strcmp(name, "fast_pan") == 0) {
 		pan = 0.03f * (float) frame;
+	}
+	else if (strcmp(name, "back_strafe") == 0) {
+		// Walk backwards while strafing left and right (exposes view dependent reflections on the floor)
+		distance = 0.025f * (float) frame;
+		lateral = 0.6f * sinf(0.12f * (float) frame);
 	}
 	else if (strcmp(name, "mixed") == 0) {
 		// 200-frame segments: slow translate, fast pan, stop-and-go, repeating
@@ -3482,8 +3488,11 @@ static void scripted_camera(first_person_camera_t* camera, const scripted_run_t*
 	}
 	// Translate along the camera's horizontal forward direction at frame 0
 	float base_rotation_z = run->base.rotation_z;
-	camera->position_world_space[0] += distance * -sinf(base_rotation_z);
-	camera->position_world_space[1] += distance * cosf(base_rotation_z);
+	if (getenv("PATH_SCALE")) {
+		lateral *= (float) atof(getenv("PATH_SCALE"));
+	}
+	camera->position_world_space[0] += distance * -sinf(base_rotation_z) + lateral * cosf(base_rotation_z);
+	camera->position_world_space[1] += distance * cosf(base_rotation_z) + lateral * sinf(base_rotation_z);
 	camera->rotation_z += pan;
 }
 
