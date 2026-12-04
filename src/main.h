@@ -399,7 +399,7 @@ typedef struct frame_queue_s {
 	//! A ring buffer of synchronization objects. It is indexed by sync_index,
 	//! not by swapchain image indices. It has size frame_count.
 	frame_sync_t* syncs;
-	//! Number of entries in syncs, i.e. the maximal number of frames in flight (FRAMES_IN_FLIGHT, by default frame_count)
+	//! Number of entries in syncs, i.e. the maximal number of frames in flight (FRAMES_IN_FLIGHT, by default 1 for the lowest latency)
 	uint32_t sync_count;
 	//! Index of the most recent entry of syncs that was used for rendering
 	uint32_t sync_index;

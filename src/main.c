@@ -2431,7 +2431,7 @@ int create_frame_queue(frame_queue_t* queue, const device_t* device, const swapc
 	memset(queue, 0, sizeof(*queue));
 	// Create synchronization objects
 	queue->frame_count = swapchain->image_count;
-	queue->sync_count = queue->frame_count;
+	queue->sync_count = 1;
 	if (getenv("FRAMES_IN_FLIGHT") && atoi(getenv("FRAMES_IN_FLIGHT")) > 0)
 		queue->sync_count = (uint32_t) atoi(getenv("FRAMES_IN_FLIGHT"));
 	queue->syncs = malloc(sizeof(frame_sync_t) * queue->sync_count);
