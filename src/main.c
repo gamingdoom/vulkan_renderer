@@ -2381,6 +2381,7 @@ int record_render_frame_commands(VkCommandBuffer cmd, application_t* app, uint32
 //! Frees objects and zeros
 void destroy_frame_sync(frame_sync_t* sync, const device_t* device) {
 	if (sync->image_acquired) vkDestroySemaphore(device->device, sync->image_acquired, NULL);
+	if (sync->in_flight) vkDestroyFence(device->device, sync->in_flight, NULL);
 	memset(sync, 0, sizeof(*sync));
 }
 
@@ -2391,6 +2392,12 @@ int create_frame_sync(frame_sync_t* sync, const device_t* device) {
 	VkSemaphoreCreateInfo semaphore_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
 	if (vkCreateSemaphore(device->device, &semaphore_info, NULL, &sync->image_acquired)) {
 		printf("Failed to create a semaphore.\n");
+		destroy_frame_sync(sync, device);
+		return 1;
+	}
+	VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT };
+	if (vkCreateFence(device->device, &fence_info, NULL, &sync->in_flight)) {
+		printf("Failed to create a fence.\n");
 		destroy_frame_sync(sync, device);
 		return 1;
 	}
@@ -2405,9 +2412,11 @@ void destroy_frame_queue(frame_queue_t* queue, const device_t* device) {
 			frame_workload_t* workload = &queue->workloads[i];
 			if (workload->command_buffer)
 				vkFreeCommandBuffers(device->device, device->command_pool, 1, &workload->command_buffer);
-			if (workload->drawing_finished_fence)
-				vkDestroyFence(device->device, workload->drawing_finished_fence, NULL);
+			if (workload->render_finished)
+				vkDestroySemaphore(device->device, workload->render_finished, NULL);
 		}
+	}
+	for (uint32_t i = 0; i != queue->sync_count; ++i) {
 		if (queue->syncs)
 			destroy_frame_sync(&queue->syncs[i], device);
 	}
@@ -2422,9 +2431,12 @@ int create_frame_queue(frame_queue_t* queue, const device_t* device, const swapc
 	memset(queue, 0, sizeof(*queue));
 	// Create synchronization objects
 	queue->frame_count = swapchain->image_count;
-	queue->syncs = malloc(sizeof(frame_sync_t) * queue->frame_count);
-	memset(queue->syncs, 0, sizeof(frame_sync_t) * queue->frame_count);
-	for (uint32_t i = 0; i != queue->frame_count; ++i) {
+	queue->sync_count = queue->frame_count;
+	if (getenv("FRAMES_IN_FLIGHT") && atoi(getenv("FRAMES_IN_FLIGHT")) > 0)
+		queue->sync_count = (uint32_t) atoi(getenv("FRAMES_IN_FLIGHT"));
+	queue->syncs = malloc(sizeof(frame_sync_t) * queue->sync_count);
+	memset(queue->syncs, 0, sizeof(frame_sync_t) * queue->sync_count);
+	for (uint32_t i = 0; i != queue->sync_count; ++i) {
 		if (create_frame_sync(&queue->syncs[i], device)) {
 			destroy_frame_queue(queue, device);
 			return 1;
@@ -2446,9 +2458,9 @@ int create_frame_queue(frame_queue_t* queue, const device_t* device, const swapc
 			destroy_frame_queue(queue, device);
 			return 1;
 		}
-		VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-		if (vkCreateFence(device->device, &fence_info, NULL, &queue->workloads[i].drawing_finished_fence)) {
-			printf("Failed to create a fence.\n");
+		VkSemaphoreCreateInfo semaphore_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+		if (vkCreateSemaphore(device->device, &semaphore_info, NULL, &queue->workloads[i].render_finished)) {
+			printf("Failed to create a semaphore.\n");
 			destroy_frame_queue(queue, device);
 			return 1;
 		}
@@ -3165,6 +3177,8 @@ VkBool32 key_pressed(GLFWwindow* window, int key) {
 
 /*! Implements user input and scene updates. Invoke this once per frame.
 	\return 0 if the application should keep running, 1 if it needs to end.*/
+int wait_for_frame_slot(application_t* app);
+
 int handle_frame_input(application_t* app) {
 	record_frame_time();
 	// Define the user interface for the current frame
@@ -3213,7 +3227,10 @@ int handle_frame_input(application_t* app) {
 		printf("Failed to apply changed settings. Shutting down.\n");
 		return 1;
 	}
-	// Update the camera
+	// Update the camera, once the frame slot is free so that the camera is sampled close to rendering
+	if (wait_for_frame_slot(app)) {
+		return 1;
+	}
 	control_camera(&app->scene_specification.camera, app->swapchain.window);
 	return 0;
 }
@@ -3331,34 +3348,78 @@ void write_constants(void* data, application_t* app) {
 	\see record_render_frame_commands()
 	\return 0 if the application should keep running, 1 if something went
 		terribly wrong and it has to end.*/
-int render_frame(application_t* app) {
-	// Get synchronization objects
+//! Per-frame CPU timeline (FRAME_LOG=path): entry (the camera was sampled just before), after acquire, after the fence wait and after
+//! present, in seconds of CLOCK_MONOTONIC.
+static FILE* g_frame_log = NULL;
+static int g_frame_log_checked = 0;
+static double frame_log_now(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double) ts.tv_sec + 1.0e-9 * (double) ts.tv_nsec;
+}
+
+//! Waits for a fence without resetting it. \return 0 on success.
+static int wait_fence(application_t* app, VkFence fence) {
+	VkResult fence_result;
+	do {
+		fence_result = vkWaitForFences(app->device.device, 1, &fence, VK_TRUE, 100000000);
+	} while (fence_result == VK_TIMEOUT);
+	if (fence_result != VK_SUCCESS) {
+		printf("Failed to wait for rendering of a frame to finish.\n");
+		return 1;
+	}
+	return 0;
+}
+
+/*! Waits until the synchronization objects that the next render_frame() uses are no longer used by a frame in flight. Called before
+	the camera is updated, so that the camera is sampled as late as possible (with FRAMES_IN_FLIGHT=1, right before the frame is
+	rendered). \return 0 on success.*/
+int wait_for_frame_slot(application_t* app) {
 	frame_queue_t* queue = &app->frame_queue;
-	queue->sync_index = (queue->sync_index + 1) % queue->frame_count;
+	if (!queue->syncs) {
+		return 0;
+	}
+	return wait_fence(app, queue->syncs[(queue->sync_index + 1) % queue->sync_count].in_flight);
+}
+
+int render_frame(application_t* app) {
+	if (!g_frame_log_checked) {
+		g_frame_log_checked = 1;
+		if (getenv("FRAME_LOG")) {
+			g_frame_log = fopen(getenv("FRAME_LOG"), "w");
+			if (g_frame_log) fprintf(g_frame_log, "frame,t_entry,t_acquired,t_fence,t_recorded,t_submitted,t_present,image\n");
+		}
+	}
+	double t_entry = frame_log_now();
+	// Get synchronization objects and wait until the frame that used them last has finished (the slot was already waited for by
+	// wait_for_frame_slot() before the camera was updated, then this wait returns immediately)
+	frame_queue_t* queue = &app->frame_queue;
+	if (wait_for_frame_slot(app)) {
+		return 1;
+	}
+	queue->sync_index = (queue->sync_index + 1) % queue->sync_count;
 	frame_sync_t* sync = &queue->syncs[queue->sync_index];
-	// Acquire the next swapchain image
+	// Acquire the next swapchain image. The semaphore is unused: the submission that waited for it has finished.
 	uint32_t swapchain_index;
 	if (vkAcquireNextImageKHR(app->device.device, app->swapchain.swapchain, UINT64_MAX, sync->image_acquired, NULL, &swapchain_index)) {
 		printf("Failed to acquire the next image from the swapchain.\n");
 		return 1;
 	}
+	double t_acquired = frame_log_now();
 	frame_workload_t* workload = &queue->workloads[swapchain_index];
 	// Perform GPU-CPU synchronization to be sure that resources that we are
 	// going to overwrite now are no longer used for rendering
-	if (workload->used) {
-		VkResult fence_result;
-		do {
-			fence_result = vkWaitForFences(app->device.device, 1, &workload->drawing_finished_fence, VK_TRUE, 100000000);
-		} while (fence_result == VK_TIMEOUT);
-		if (fence_result != VK_SUCCESS) {
-			printf("Failed to wait for rendering of a frame to finish.\n");
-			return 1;
-		}
-		if (vkResetFences(app->device.device, 1, &workload->drawing_finished_fence)) {
-			printf("Failed to reset a fence for reuse in upcoming frames.\n");
+	if (workload->used && workload->last_fence != sync->in_flight) {
+		if (wait_fence(app, workload->last_fence)) {
 			return 1;
 		}
 	}
+	if (vkResetFences(app->device.device, 1, &sync->in_flight)) {
+		printf("Failed to reset a fence for reuse in upcoming frames.\n");
+		return 1;
+	}
+	workload->last_fence = sync->in_flight;
+	double t_fence = frame_log_now();
 	if (gpu_timing_enabled() && workload->used) {
 		collect_gpu_timing(&app->device, swapchain_index);
 	}
@@ -3377,6 +3438,7 @@ int render_frame(application_t* app) {
 		printf("Failed to record a command buffer for rendering the scene.\n");
 		return 1;
 	}
+	double t_recorded = frame_log_now();
 	// Queue the command buffer for rendering
 	VkPipelineStageFlags destination_stage_masks[] = {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
 	VkSubmitInfo render_submit_info = {
@@ -3386,11 +3448,14 @@ int render_frame(application_t* app) {
 		.waitSemaphoreCount = 1,
 		.pWaitSemaphores = &sync->image_acquired,
 		.pWaitDstStageMask = destination_stage_masks,
+		.signalSemaphoreCount = 1,
+		.pSignalSemaphores = &workload->render_finished,
 	};
-	if (vkQueueSubmit(app->device.queue, 1, &render_submit_info, workload->drawing_finished_fence)) {
+	if (vkQueueSubmit(app->device.queue, 1, &render_submit_info, sync->in_flight)) {
 		printf("Failed to submit the command buffer for rendering a frame to the queue.\n");
 		return 1;
 	}
+	double t_submitted = frame_log_now();
 	// Take a screenshot if requested
 	implement_screenshot(&app->screenshot, &app->swapchain, &app->device, swapchain_index);
 	// Present the image in the window
@@ -3398,12 +3463,17 @@ int render_frame(application_t* app) {
 		.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
 		.swapchainCount = 1,
 		.pSwapchains = &app->swapchain.swapchain,
-		.pImageIndices = &swapchain_index
+		.pImageIndices = &swapchain_index,
+		.waitSemaphoreCount = 1,
+		.pWaitSemaphores = &workload->render_finished,
 	};
 	VkResult present_result;
 	if (present_result = vkQueuePresentKHR(app->device.queue, &present_info)) {
 		printf("Failed to present the rendered frame to the window. Error code %d. Attempting a swapchain resize.\n", present_result);
 		app->frame_queue.recreate_swapchain = VK_TRUE;
+	}
+	if (g_frame_log) {
+		fprintf(g_frame_log, "%u,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%u\n", g_dlss_frame, t_entry, t_acquired, t_fence, t_recorded, t_submitted, frame_log_now(), swapchain_index);
 	}
 	++g_dlss_frame;
 	return 0;

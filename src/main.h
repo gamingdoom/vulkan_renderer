@@ -365,6 +365,9 @@ typedef struct render_pass_s {
 typedef struct frame_sync_s {
 	//! Signaled once an image from the swapchain is available
 	VkSemaphore image_acquired;
+	//! Signaled once the submission that waited for image_acquired has finished. Waited for before image_acquired is reused, which also
+	//! limits the number of frames in flight to the number of frame_sync_t objects.
+	VkFence in_flight;
 } frame_sync_t;
 
 
@@ -376,9 +379,12 @@ typedef struct frame_workload_s {
 	VkCommandBuffer command_buffer;
 	//! Whether this workload has ever been submitted for rendering
 	VkBool32 used;
-	//! Signaled once all drawing has finished. Used to synchronize CPU and GPU
-	//! execution by waiting for this fence before reusing this workload
-	VkFence drawing_finished_fence;
+	//! The in_flight fence of the frame_sync_t used by the most recent submission of this workload. Waited for before reusing this
+	//! workload (its command buffer and per swapchain image resources). Not owned.
+	VkFence last_fence;
+	//! Signaled once drawing to this swapchain image has finished, the present waits for it. One per swapchain image, since a semaphore
+	//! waited for by a present can only be reused once that image has been acquired again.
+	VkSemaphore render_finished;
 } frame_workload_t;
 
 //! Handles a command buffer for each swapchain image and corresponding
@@ -393,6 +399,8 @@ typedef struct frame_queue_s {
 	//! A ring buffer of synchronization objects. It is indexed by sync_index,
 	//! not by swapchain image indices. It has size frame_count.
 	frame_sync_t* syncs;
+	//! Number of entries in syncs, i.e. the maximal number of frames in flight (FRAMES_IN_FLIGHT, by default frame_count)
+	uint32_t sync_count;
 	//! Index of the most recent entry of syncs that was used for rendering
 	uint32_t sync_index;
 	//! Set if rendering of the previous frame encountered an exception that
