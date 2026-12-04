@@ -3412,7 +3412,7 @@ int render_frame(application_t* app) {
 
 //! State for deterministic, scripted benchmarking. Controlled by environment
 //! variables RENDER_FRAMES (exit after exactly N frames), CAMERA_PATH
-//! (slow_translate, fast_pan, stop_and_go, back_strafe or mixed) and DUMP_FRAMES_DIR
+//! (slow_translate, fast_pan, stop_and_go, back_strafe, fast_strafe or mixed) and DUMP_FRAMES_DIR
 //! (write every frame losslessly to frame_%05d.png there). The camera pose is
 //! a pure function of the frame index.
 typedef struct scripted_run_s {
@@ -3451,6 +3451,10 @@ static void scripted_camera(first_person_camera_t* camera, const scripted_run_t*
 	}
 	else if (strcmp(name, "fast_pan") == 0) {
 		pan = 0.03f * (float) frame;
+	}
+	else if (strcmp(name, "fast_strafe") == 0) {
+		// Strafe left and right quickly (large parallax between the window mullions and the background)
+		lateral = 1.2f * sinf(0.25f * (float) frame);
 	}
 	else if (strcmp(name, "back_strafe") == 0) {
 		// Walk backwards while strafing left and right (exposes view dependent reflections on the floor)
