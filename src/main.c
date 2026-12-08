@@ -3045,6 +3045,10 @@ int startup_application(application_t* app, int experiment_index, bool_override_
 	if (getenv("SAMPLE_COUNT") && atoi(getenv("SAMPLE_COUNT")) > 0) {
 		app->render_settings.sample_count = (uint32_t) atoi(getenv("SAMPLE_COUNT"));
 	}
+	// Experiment override: TRACE_SHADOW_RAYS=0 turns the shadow rays off, leaving the shading pass as a pure rasterized (no ray queries) shading workload
+	if (getenv("TRACE_SHADOW_RAYS")) {
+		app->render_settings.trace_shadow_rays = atoi(getenv("TRACE_SHADOW_RAYS")) ? VK_TRUE : VK_FALSE;
+	}
 	app->render_settings.trace_shadow_rays &= app->device.ray_tracing_supported;
 	// Create the swapchain
 	if (create_or_resize_swapchain(&app->swapchain, &app->device, VK_FALSE, application_display_name, 1920, 1080, app->render_settings.v_sync)) {
