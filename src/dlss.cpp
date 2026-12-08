@@ -85,6 +85,22 @@ extern "C" int dlss_ensure_feature(VkCommandBuffer cmd, uint32_t render_width, u
 	if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_AllocateParameters(&params))) {
 		return 1;
 	}
+	// DLSS_PRESET=J|K|L|M pins the DLSS render preset (the model) for every mode; unset = the driver's default per mode
+	if (const char* preset_name = getenv("DLSS_PRESET")) {
+		unsigned int preset = NVSDK_NGX_DLSS_Hint_Render_Preset_Default;
+		switch (preset_name[0]) {
+			case 'J': preset = NVSDK_NGX_DLSS_Hint_Render_Preset_J; break;
+			case 'K': preset = NVSDK_NGX_DLSS_Hint_Render_Preset_K; break;
+			case 'L': preset = NVSDK_NGX_DLSS_Hint_Render_Preset_L; break;
+			case 'M': preset = NVSDK_NGX_DLSS_Hint_Render_Preset_M; break;
+			default: break;
+		}
+		NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, preset);
+		NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, preset);
+		NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, preset);
+		NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, preset);
+		NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, preset);
+	}
 	NVSDK_NGX_Result result = NGX_VULKAN_CREATE_DLSS_EXT(cmd, 1, 1, &g_feature, params, &create_params);
 	ngx_log("create DLSS feature", result);
 	NVSDK_NGX_VULKAN_DestroyParameters(params);
